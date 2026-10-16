@@ -41,6 +41,7 @@ from src.run_control import RunCancelledError, ensure_not_cancelled
 from src.agents.utils import (
     parse_agent_turn,
     parse_json_from_text,
+    sanitize_context_refs,
     trim_conversation,
     target_files_exist,
     _looks_like_tool_call_attempt,
@@ -64,7 +65,7 @@ from src.agents.tool_diagnostics import (
     tool_failure_signature,
 )
 from src.agents.read_ledger import ReadLedger
-from src.agents.tool_feedback import render_tool_feedback
+from src.agents.tool_feedback import render_tool_body, render_tool_feedback
 
 # ---------------------------------------------------------------------------
 # Paths and configuration
@@ -199,9 +200,25 @@ def run_worker(
         if memory_constraints.strip():
             print("    [Worker] Injecting memory constraints from prior failures.")
 
+        prefetch_md = ""
+        ctx_settings = get_settings().runtime.context
+        if ctx_settings.context_refs_prefetch and ms.get("context_refs"):
+            prefetch_md, prefetched, prefetched_chars = _prefetch_context_refs(
+                ms["context_refs"], read_ledger, ctx_settings.context_refs_prefetch_max_chars,
+            )
+            if emitter:
+                emitter.emit(
+                    "worker.context_refs",
+                    milestone_id=ms_id,
+                    count=len(ms["context_refs"]),
+                    prefetched=prefetched,
+                    prefetched_chars=prefetched_chars,
+                )
+
         user_turn = (
             f"{_workspace_context_block(target_files)}\n"
             f"{_worker_milestone_brief(ms)}\n"
+            f"{prefetch_md}"
             f"## Current Mission\n{plan.get('title', '')}\n\n"
             f"{_user_preferences_block(plan)}"
             f"## Milestone to Implement\n"
@@ -876,7 +893,40 @@ def _normalize_milestone_for_worker(milestone: dict) -> dict:
         for item in milestone.get("acceptance_criteria", [])
         if str(item).strip()
     ]
+    ctx = get_settings().runtime.context
+    ms["context_refs"] = (
+        sanitize_context_refs(milestone.get("context_refs"), get_workspace_root())
+        if ctx.context_refs_enabled else []
+    )
     return ms
+
+
+def _prefetch_context_refs(
+    refs: list[dict[str, Any]],
+    ledger: ReadLedger,
+    budget_chars: int,
+) -> tuple[str, int, int]:
+    """Read the pointed-at ranges now. Returns (markdown, count, chars)."""
+    blocks: list[str] = []
+    used = 0
+    for ref in refs:
+        result = dispatch("read_file", {
+            "file_path": ref["path"],
+            "offset": ref["start"],
+            "limit": ref["end"] - ref["start"] + 1,
+        })
+        if not result.get("success"):
+            continue
+        block = render_tool_feedback("read_file", result)
+        if used + len(block) > budget_chars:
+            break
+        blocks.append(block)
+        used += len(block)
+        ledger.record_visible(result, 0)
+    if not blocks:
+        return "", 0, 0
+    body = "\n".join(blocks)
+    return f"### Prefetched code (current contents)\n{body}\n\n", len(blocks), used
 
 
 def _workspace_context_block(target_files: list[str] | None = None) -> str:
@@ -936,9 +986,25 @@ def _worker_milestone_brief(ms: dict) -> str:
             "Write the tests, then signal complete.\n"
         )
 
+    refs_md = ""
+    refs = ms.get("context_refs") or []
+    if refs:
+        pointers = "\n".join(
+            f"- `{ref['path']}` L{ref['start']}-{ref['end']}"
+            + (f" ({ref['symbol']})" if ref.get("symbol") else "")
+            + (f": {ref['why']}" if ref.get("why") else "")
+            for ref in refs
+        )
+        refs_md = (
+            "### Code located during planning\n"
+            f"{pointers}\n"
+            "Read these ranges with read_file offset/limit instead of searching for them again.\n\n"
+        )
+
     return (
         "## REQUIRED deliverables (must all exist before complete)\n"
         f"{targets_md}\n\n"
+        f"{refs_md}"
         "## Acceptance criteria (the Validator will compile the checks)\n"
         + "\n".join(f"- {item}" for item in ms.get("acceptance_criteria", []))
         + "\n\n"

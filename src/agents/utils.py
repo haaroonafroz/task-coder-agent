@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from pathlib import Path
 from typing import Any, Optional
 
 
@@ -345,3 +346,88 @@ def target_files_exist(target_files: list[str]) -> tuple[bool, list[str]]:
         if not p.exists():
             missing.append(rel)
     return (len(missing) == 0, missing)
+
+
+# ---------------------------------------------------------------------------
+# Planning -> worker handoff pointers (milestone.context_refs)
+# ---------------------------------------------------------------------------
+
+CONTEXT_REFS_MAX = 6
+CONTEXT_REF_MAX_SPAN = 120
+_CONTEXT_REF_DEFAULT_SPAN = 40
+_LINE_RANGE_RE = re.compile(r"\s*(\d+)\s*(?:-\s*(\d+))?\s*")
+
+
+def sanitize_context_refs(refs: Any, workspace_root: Path) -> list[dict[str, Any]]:
+    """Keep only pointers that resolve to a readable, non-sensitive workspace file.
+
+    Output items are ``{"path", "start", "end", "symbol", "why"}``. Never raises:
+    anything malformed is dropped.
+    """
+    try:
+        return _sanitize_context_refs(refs, workspace_root)
+    except Exception:
+        return []
+
+
+def _sanitize_context_refs(refs: Any, workspace_root: Path) -> list[dict[str, Any]]:
+    # Imported here: src.tools imports agent helpers indirectly, so a module-level
+    # import would create a cycle.
+    from src.tools.paths import is_sensitive_workspace_path, normalize_workspace_path
+
+    if not isinstance(refs, list):
+        return []
+    root = workspace_root.resolve()
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int]] = set()
+    for item in refs:
+        if len(out) >= CONTEXT_REFS_MAX:
+            break
+        if not isinstance(item, dict):
+            continue
+        raw_path = normalize_workspace_path(str(item.get("path", "")).strip())
+        if not raw_path:
+            continue
+        target = root / raw_path
+        try:
+            rel = str(target.resolve().relative_to(root))
+        except ValueError:
+            continue
+        if is_sensitive_workspace_path(target) or not target.is_file():
+            continue
+        try:
+            total = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            continue
+        span = _parse_line_range(item.get("lines"))
+        if span is None or total == 0:
+            continue
+        start, end = span
+        start = max(1, start)
+        end = min(end, total)
+        if start > total or end < start:
+            continue
+        if end - start + 1 > CONTEXT_REF_MAX_SPAN:
+            end = start + CONTEXT_REF_MAX_SPAN - 1
+        key = (rel, start, end)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "path": rel,
+            "start": start,
+            "end": end,
+            "symbol": str(item.get("symbol") or "").strip()[:80],
+            "why": str(item.get("why") or "").strip()[:160],
+        })
+    return out
+
+
+def _parse_line_range(raw: Any) -> Optional[tuple[int, int]]:
+    """Parse ``"a-b"`` or ``"a"``; a single line expands to a fixed-size window."""
+    match = _LINE_RANGE_RE.fullmatch(str(raw if raw is not None else "1"))
+    if match is None:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2)) if match.group(2) else start + _CONTEXT_REF_DEFAULT_SPAN
+    return start, max(start, end)
