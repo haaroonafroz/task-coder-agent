@@ -51,3 +51,5 @@ active_mission/handoffs/*.json
 */memory_store.json
 */plan.json
 *sessions/*
+# Code index databases (resolve_home()/code_index)
+/code_index/
