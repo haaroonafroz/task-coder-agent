@@ -60,10 +60,10 @@ from src.sandbox.dependency_check import (
 )
 from src.agents.tool_diagnostics import (
     compact_event_args,
-    compact_tool_result,
     event_diagnostics,
     tool_failure_signature,
 )
+from src.agents.tool_feedback import render_tool_feedback
 
 # ---------------------------------------------------------------------------
 # Paths and configuration
@@ -469,10 +469,7 @@ def run_worker(
             if contract_error:
                 tool_result = contract_error
                 tool_call_count += 1
-                batch_results.append(
-                    f"Tool result for `{tool_name}`:\n```json\n"
-                    f"{compact_tool_result(tool_result)}\n```"
-                )
+                batch_results.append(render_tool_feedback(tool_name, tool_result))
                 if emitter:
                     emitter.emit(
                         "tool.result",
@@ -587,12 +584,8 @@ def run_worker(
                 total_ui_inspect_calls += 1
                 ui_calls_since_write += 1
 
-            result_text = compact_tool_result(tool_result)
-            hint = tool_result.get("hint")
-            if isinstance(hint, str) and hint.strip():
-                result_text += f"\n\nHint: {hint.strip()}"
             batch_results.append(
-                f"Tool result for `{tool_name}`:\n```json\n{result_text}\n```"
+                render_tool_feedback(tool_name, tool_result, hint=tool_result.get("hint"))
             )
 
             handoff_failure = (

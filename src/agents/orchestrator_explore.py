@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from src.agents.tool_diagnostics import compact_event_args, compact_tool_result, event_diagnostics
+from src.agents.tool_diagnostics import compact_event_args, event_diagnostics
+from src.agents.tool_feedback import render_tool_feedback
 from src.agents.utils import parse_agent_turn, validate_plan_payload, trim_conversation
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
@@ -320,10 +321,7 @@ def run_orchestration_explore(
             contract_error = validate_tool_call(tool_name, tool_args)
             if contract_error:
                 tool_call_count += 1
-                batch_results.append(
-                    f"Tool result for `{tool_name}`:\n```json\n"
-                    f"{compact_tool_result(contract_error)}\n```"
-                )
+                batch_results.append(render_tool_feedback(tool_name, contract_error))
                 continue
 
             print(
@@ -359,10 +357,7 @@ def run_orchestration_explore(
                     **event_diagnostics(tool_name, tool_args, tool_result, duration_ms),
                 )
 
-            batch_results.append(
-                f"Tool result for `{tool_name}`:\n```json\n"
-                f"{compact_tool_result(tool_result)}\n```"
-            )
+            batch_results.append(render_tool_feedback(tool_name, tool_result))
 
         feedback = "\n\n".join(batch_results)
         if call_note:

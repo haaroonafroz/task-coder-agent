@@ -94,6 +94,8 @@ def event_diagnostics(
         "execution_mode",
         "executor",
         "cwd",
+        "truncated",
+        "unchanged",
     ):
         if key in result:
             payload[key] = result[key]

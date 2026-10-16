@@ -104,3 +104,17 @@ def test_empty_api_key_preserves_existing(tmp_path: Path, monkeypatch) -> None:
     }
     preserved = _preserve_secrets(current, patch)
     assert preserved["llm"]["providers"][0]["api_key"] == "keep-me"
+
+
+def test_context_settings_defaults_and_legacy_load(tmp_path: Path, monkeypatch) -> None:
+    from src.settings.schema import MissionsSettings
+
+    monkeypatch.setenv("TASK_CODER_HOME", str(tmp_path / "home"))
+    reset_settings()
+    settings = get_settings()
+    assert settings.runtime.context.text_tool_results is True
+    assert settings.runtime.context.context_refs_prefetch is False
+
+    legacy = MissionsSettings.model_validate({"runtime": {"max_worker_tool_calls": 7}})
+    assert legacy.runtime.context.read_file_dedupe is True
+    assert legacy.runtime.max_worker_tool_calls == 7

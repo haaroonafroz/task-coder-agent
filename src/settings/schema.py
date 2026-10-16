@@ -156,6 +156,23 @@ class SandboxSettings(BaseModel):
     require_bwrap: bool = False
 
 
+class ContextSettings(BaseModel):
+    """Token-efficiency features. Each flag off == pre-change behaviour."""
+
+    text_tool_results: bool = True
+    tool_result_max_chars: int = 4000
+    read_file_dedupe: bool = True
+    grep_default_max_results: int = 40
+    grep_max_line_chars: int = 200
+    context_refs_enabled: bool = True
+    context_refs_prefetch: bool = False
+    context_refs_prefetch_max_chars: int = 4000
+    code_index_enabled: bool = True
+    code_index_min_source_files: int = 30
+    repo_map_tokens_orchestrator: int = 1000
+    repo_map_tokens_worker: int = 800
+
+
 class RuntimeSettings(BaseModel):
     max_worker_batch_calls: int = 3
     max_worker_history_turns: int = 40
@@ -175,6 +192,7 @@ class RuntimeSettings(BaseModel):
     orchestrator_explore_enabled: bool = True
     log_level: str = "ERROR"
     sandbox: SandboxSettings = Field(default_factory=SandboxSettings)
+    context: ContextSettings = Field(default_factory=ContextSettings)
 
 
 class ObservabilitySettings(BaseModel):
