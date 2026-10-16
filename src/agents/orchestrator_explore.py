@@ -20,6 +20,7 @@ from src.telemetry import span_llm_call, span_tool_call, TelemetryContext
 from src.tools import dispatch
 from src.tools.tool_contracts import normalize_tool_args, validate_tool_call
 from src.agents.llm_stream_events import stream_context_for
+from src.tools.code_nav import active_nav_tools, code_nav_tools_md
 
 _ORCHESTRATOR_READ_TOOLS = frozenset({
     "list_directory",
@@ -228,7 +229,7 @@ def run_orchestration_explore(
             f"```json\n{json.dumps(triage_report, indent=2)[:8000]}\n```\n\n"
         )
     user_turn += (
-        f"{_EXPLORE_TOOLS_MD}\n"
+        f"{_EXPLORE_TOOLS_MD}{code_nav_tools_md()}\n"
         "Explore the workspace with read-only tools, then emit "
         '`{"action": "plan", "plan": {...}}`.'
     )
@@ -314,7 +315,7 @@ def run_orchestration_explore(
             tool_args = normalize_tool_args(tool_name, call.get("args", {}) or {})
             reasoning = str(call.get("reasoning", "") or "")
 
-            if tool_name not in _ORCHESTRATOR_READ_TOOLS:
+            if tool_name not in _ORCHESTRATOR_READ_TOOLS | active_nav_tools():
                 batch_results.append(
                     f"Tool `{tool_name}` is not available during exploration. "
                     f"Allowed: {sorted(_ORCHESTRATOR_READ_TOOLS)}"
@@ -346,7 +347,7 @@ def run_orchestration_explore(
             started = time.perf_counter()
             with span_tool_call(tool_name, "orchestrator_explore", session=session):
                 tool_result = dispatch(tool_name, tool_args)
-            if tool_name == "read_file":
+            if tool_name in ("read_file", "read_symbol"):
                 tool_result = read_ledger.observe(tool_args, tool_result, len(conversation))
             tool_call_count += 1
             duration_ms = (time.perf_counter() - started) * 1000.0

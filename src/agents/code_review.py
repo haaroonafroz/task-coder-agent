@@ -15,6 +15,7 @@ from src.agents.tool_diagnostics import compact_event_args, event_diagnostics
 from src.agents.read_ledger import ReadLedger
 from src.agents.tool_feedback import render_tool_feedback
 from src.agents.utils import parse_agent_turn, trim_conversation
+from src.tools.code_nav import active_nav_tools, code_nav_tools_md
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
 from src.settings import get_settings
@@ -94,7 +95,7 @@ def run_code_review(
     prompt = (
         f"{orientation}\n\n"
         f"## User request\n{user_request}\n\n"
-        f"{_TOOLS_MD}\n"
+        f"{_TOOLS_MD}{code_nav_tools_md()}\n"
     )
     if verification_of:
         prompt += (
@@ -186,7 +187,7 @@ def run_code_review(
             tool_name = str(call.get("tool", "") or "")
             args = normalize_tool_args(tool_name, call.get("args", {}) or {})
             reasoning = str(call.get("reasoning", "") or "")
-            if tool_name not in _REVIEW_TOOLS:
+            if tool_name not in _REVIEW_TOOLS | active_nav_tools():
                 tool_result = {
                     "success": False,
                     "error_category": "review_tool_denied",
@@ -217,7 +218,7 @@ def run_code_review(
                     with span_tool_call(tool_name, phase, session=session):
                         tool_result = dispatch(tool_name, args)
                     duration_ms = (time.perf_counter() - started) * 1000.0
-                    if tool_name == "read_file":
+                    if tool_name in ("read_file", "read_symbol"):
                         tool_result = read_ledger.observe(args, tool_result, len(conversation))
             tool_calls += 1
             if emitter:

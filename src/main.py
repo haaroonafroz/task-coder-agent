@@ -61,6 +61,7 @@ from src.tools.file_ops import (
     clear_milestone_write_policy,
 )
 from src.tools.paths import set_workspace_root, get_workspace_root, reset_workspace_root
+from src.tools.code_nav import active_nav_tools
 from src.session import SessionContext, SessionManager
 from src.sandbox import activate_sandbox, deactivate_sandbox
 from src.sandbox.process_manager import format_allowed_ports_block
@@ -2338,7 +2339,7 @@ class MissionsRuntime:
         initial_discovery = self._router.search_tools(intent, top_k=3)
         curated_tools_md = initial_discovery.get("documentation", "")
         active_tools.update(initial_discovery.get("tools", []))
-        for tool_name in _CORE_WORKER_TOOLS:
+        for tool_name in _CORE_WORKER_TOOLS + tuple(sorted(active_nav_tools())):
             skill = self._router.get_skill_by_name(tool_name)
             if skill and skill not in curated_tools_md:
                 curated_tools_md = (

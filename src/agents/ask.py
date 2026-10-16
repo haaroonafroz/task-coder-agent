@@ -30,6 +30,7 @@ from src.session import SessionContext
 from src.settings import get_settings
 from src.telemetry import TelemetryContext, span_llm_call, span_tool_call
 from src.tools import dispatch
+from src.tools.code_nav import active_nav_tools, code_nav_tools_md
 from src.tools.tool_contracts import normalize_tool_args, validate_tool_call
 
 _ROOT = Path(__file__).parent.parent.parent
@@ -235,7 +236,7 @@ def run_ask(
                 messages=trim_conversation(conversation, max_turns=16),
                 model=model,
                 max_tokens=role_cfg.max_tokens,
-                system_prompt=_ASK_MD,
+                system_prompt=_ASK_MD + code_nav_tools_md(),
                 json_mode=True,
                 role="ask",
                 stream_context=stream_context_for(
@@ -286,7 +287,7 @@ def run_ask(
             args = normalize_tool_args(tool_name, call.get("args", {}) or {})
             reasoning = str(call.get("reasoning", "") or "")
 
-            if tool_name not in _ASK_READ_TOOLS:
+            if tool_name not in _ASK_READ_TOOLS | active_nav_tools():
                 tool_result = {
                     "success": False,
                     "error_category": "ask_tool_denied",
@@ -297,7 +298,7 @@ def run_ask(
                 }
                 duration_ms = 0.0
             else:
-                contract_error = validate_tool_call(tool_name, args, active_tools=_ASK_READ_TOOLS)
+                contract_error = validate_tool_call(tool_name, args, active_tools=_ASK_READ_TOOLS | active_nav_tools())
                 if contract_error:
                     tool_result = contract_error
                     duration_ms = 0.0
@@ -318,7 +319,7 @@ def run_ask(
                     with span_tool_call(tool_name, "ask", session=telemetry):
                         tool_result = dispatch(tool_name, args)
                     duration_ms = (time.perf_counter() - started) * 1000.0
-                    if tool_name == "read_file":
+                    if tool_name in ("read_file", "read_symbol"):
                         tool_result = read_ledger.observe(args, tool_result, len(conversation))
 
             tool_calls += 1
@@ -370,7 +371,7 @@ def run_ask(
             ],
             model=model,
             max_tokens=role_cfg.max_tokens,
-            system_prompt=_ASK_MD,
+            system_prompt=_ASK_MD + code_nav_tools_md(),
             json_mode=True,
             role="ask",
             stream_context=stream_context_for(

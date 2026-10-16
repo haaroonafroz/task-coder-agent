@@ -168,6 +168,65 @@
   ```
 <!-- SKILL_END -->
 
+<!-- SKILL_START: file_outline -->
+## Skill Name: file_outline
+- **Description:** Lists the classes and functions in one Python file with signatures and line ranges, without reading the file body. Available only when the code index is in use for this workspace.
+- **Keywords:** outline, structure, symbols, classes, functions, map, overview
+- **Parameters:**
+  - `file_path` (string): Workspace-relative path to a `.py` file.
+- **Returns:** `<path> (N symbols, M lines)`, then one row per symbol: `L<start>-<end> <signature>`. Methods are indented under their class.
+- **When to use:** Before reading a large Python file. Pick the symbol you need, then call `read_symbol` for its body instead of reading the whole file.
+- **Example:**
+  ```json
+  {"tool": "file_outline", "args": {"file_path": "src/agents/worker.py"}, "reasoning": "Finding the worker entry point before reading it."}
+  ```
+<!-- SKILL_END -->
+
+<!-- SKILL_START: find_symbol -->
+## Skill Name: find_symbol
+- **Description:** Finds where a class or function is defined in the workspace. Matches the bare name or a qualified name such as `Class.method`. Available only when the code index is in use.
+- **Keywords:** definition, symbol, where defined, def, class, locate
+- **Parameters:**
+  - `name` (string): Symbol name to look up.
+  - `kind` (string, optional): `function`, `method`, or `class`.
+- **Returns:** `find_symbol `name`: N definition(s)`, then `path L<start>-<end> <signature>` rows.
+- **When to use:** Locating a definition when you know its name but not its file. Prefer this over `search_grep` for "where is X defined".
+- **Example:**
+  ```json
+  {"tool": "find_symbol", "args": {"name": "dispatch", "kind": "function"}, "reasoning": "Locating the tool dispatcher."}
+  ```
+<!-- SKILL_END -->
+
+<!-- SKILL_START: find_references -->
+## Skill Name: find_references
+- **Description:** Lists call and import sites of a name across Python files. Files that import the defining module are listed first. Available only when the code index is in use.
+- **Keywords:** references, usages, callers, who calls, imports, uses
+- **Parameters:**
+  - `name` (string): Name to find references to.
+  - `max_results` (integer, optional): Cap on returned references (default 30, max 100).
+- **Returns:** `N references to `name` (showing K)`, then `path:line [enclosing] text` rows.
+- **When to use:** Checking who depends on a function before changing its signature. Matching is by name, so common names can return noisy hits; confirm with `read_file` when it matters.
+- **Example:**
+  ```json
+  {"tool": "find_references", "args": {"name": "read_file", "max_results": 15}, "reasoning": "Checking callers before changing read_file."}
+  ```
+<!-- SKILL_END -->
+
+<!-- SKILL_START: read_symbol -->
+## Skill Name: read_symbol
+- **Description:** Reads the body of one class or function by name. Returns the same format as `read_file`, so line budgets and `next_offset` paging apply. Available only when the code index is in use.
+- **Keywords:** read, body, function, class, source, implementation, method
+- **Parameters:**
+  - `name` (string): Symbol name, or qualified name such as `Class.method`.
+  - `file_path` (string, optional): Restrict to this file. Required when the name is defined in more than one file.
+- **Returns:** Same as `read_file`, with the symbol name in the header. If the name is ambiguous, returns `error: ambiguous` with `candidates`.
+- **When to use:** Reading one function instead of a whole large file. Use `file_outline` or `find_symbol` first if you are unsure of the location.
+- **Example:**
+  ```json
+  {"tool": "read_symbol", "args": {"name": "Orchestrator.plan", "file_path": "src/agents/orchestrator.py"}, "reasoning": "Reading the plan method only."}
+  ```
+<!-- SKILL_END -->
+
 <!-- SKILL_START: run_pytest -->
 ## Skill Name: run_pytest
 - **Description:** Runs the Python test suite (pytest) on a targeted test file or directory. Captures stdout, stderr, and exit code.

@@ -564,7 +564,7 @@ def run_worker(
             else:
                 with span_tool_call(tool_name, ms_id, session=session):
                     tool_result = dispatch(tool_name, tool_args)
-            if tool_name == "read_file":
+            if tool_name in ("read_file", "read_symbol"):
                 tool_result = read_ledger.observe(tool_args, tool_result, len(conversation))
 
             if tool_name == "serve_app":

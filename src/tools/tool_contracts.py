@@ -74,6 +74,22 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "required": {"query": str},
         "optional": {"limit": int},
     },
+    "file_outline": {
+        "required": {"file_path": str},
+        "optional": {},
+    },
+    "find_symbol": {
+        "required": {"name": str},
+        "optional": {"kind": str},
+    },
+    "find_references": {
+        "required": {"name": str},
+        "optional": {"max_results": int},
+    },
+    "read_symbol": {
+        "required": {"name": str},
+        "optional": {"file_path": str},
+    },
     "project_info": {
         "required": {},
         "optional": {"max_entries": int},
@@ -140,6 +156,24 @@ _ARG_ALIASES: dict[str, dict[str, str]] = {
         "start": "offset",
         "num_lines": "limit",
         "max_lines": "limit",
+    },
+    "file_outline": {
+        "path": "file_path",
+        "file": "file_path",
+    },
+    "read_symbol": {
+        "symbol": "name",
+        "query": "name",
+        "path": "file_path",
+        "file": "file_path",
+    },
+    "find_symbol": {
+        "symbol": "name",
+        "query": "name",
+    },
+    "find_references": {
+        "symbol": "name",
+        "query": "name",
     },
     "search_grep": {
         "path": "target_dir",

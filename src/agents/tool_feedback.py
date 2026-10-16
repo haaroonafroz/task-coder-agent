@@ -52,6 +52,35 @@ def _footer(next_offset: Any) -> str:
     return f"[truncated - continue with read_file offset={next_offset}]"
 
 
+def _render_outline(result: dict[str, Any], limit: int) -> str:  # noqa: ARG001
+    symbols = result.get("symbols") or []
+    lines = [f"{result.get('path')} ({len(symbols)} symbols, {result.get('total_lines', 0)} lines)"]
+    for sym in symbols:
+        depth = "  " if sym.get("kind") == "method" else ""
+        lines.append(f"{depth}L{sym.get('start_line')}-{sym.get('end_line')} {sym.get('signature')}")
+    if result.get("truncated"):
+        lines.append("(outline truncated)")
+    return "\n".join(lines)
+
+
+def _render_find_symbol(result: dict[str, Any], limit: int) -> str:  # noqa: ARG001
+    matches = result.get("matches") or []
+    lines = [f"find_symbol `{result.get('name')}`: {result.get('total', len(matches))} definition(s)"]
+    for item in matches:
+        lines.append(f"{item.get('path')} L{item.get('start_line')}-{item.get('end_line')} {item.get('signature')}")
+    return "\n".join(lines)
+
+
+def _render_find_references(result: dict[str, Any], limit: int) -> str:  # noqa: ARG001
+    refs = result.get("refs") or []
+    total = result.get("total", len(refs))
+    lines = [f"{total} references to `{result.get('name')}` (showing {len(refs)})"]
+    for ref in refs:
+        where = f" [{ref.get('enclosing')}]" if ref.get("enclosing") else ""
+        lines.append(f"{ref.get('path')}:{ref.get('line')}{where} {ref.get('text', '')}".rstrip())
+    return "\n".join(lines)
+
+
 def _render_read_file(result: dict[str, Any], limit: int) -> str:
     """Header, then as many whole lines as fit in ``limit``, then a footer.
 
@@ -62,15 +91,16 @@ def _render_read_file(result: dict[str, Any], limit: int) -> str:
     start = int(result.get("start_line", 1) or 1)
     end = int(result.get("end_line", start - 1))
     total = result.get("total_lines", 0)
+    suffix = f" ({result['symbol']})" if result.get("symbol") else ""
     if end < start:
-        return f"{path} (no lines in range; file has {total} lines)"
+        return f"{path} (no lines in range; file has {total} lines){suffix}"
 
     content = str(result.get("content", ""))
     if content.endswith("\n"):
         content = content[:-1]
     lines = content.split("\n")
     more_after = bool(result.get("truncated") and result.get("next_offset"))
-    full_header = f"{path} L{start}-{start + len(lines) - 1} of {total}"
+    full_header = f"{path} L{start}-{start + len(lines) - 1} of {total}{suffix}"
     full = "\n".join([full_header, content] + ([_footer(result["next_offset"])] if more_after else []))
     if len(full) <= limit:
         return full
@@ -91,7 +121,7 @@ def _render_read_file(result: dict[str, Any], limit: int) -> str:
 
     kept_end = start + len(kept) - 1
     next_offset = result.get("next_offset") if (more_after and len(kept) == len(lines)) else kept_end + 1
-    header = f"{path} L{start}-{kept_end} of {total}"
+    header = f"{path} L{start}-{kept_end} of {total}{suffix}"
     return "\n".join([header, "\n".join(kept), _footer(next_offset)])
 
 
@@ -144,6 +174,10 @@ def _render_search_grep(result: dict[str, Any], limit: int) -> str:  # noqa: ARG
 
 _TEXT_RENDERERS: dict[str, Callable[[dict[str, Any], int], str]] = {
     "read_file": _render_read_file,
+    "read_symbol": _render_read_file,
+    "file_outline": _render_outline,
+    "find_symbol": _render_find_symbol,
+    "find_references": _render_find_references,
     "list_directory": _render_list_directory,
     "search_grep": _render_search_grep,
 }
