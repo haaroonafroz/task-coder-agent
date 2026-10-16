@@ -13,7 +13,7 @@ from src.tools.file_ops import read_file, write_file, patch_file, list_directory
 from src.tools.git_ops import git_commit, git_diff, view_git_log
 from src.tools.system_ops import run_pytest, run_linter, install_dependency, search_grep, run_shellscript, uninstall_dependency
 from src.tools.capabilities import probe_dependency, project_info, run_checks
-from src.tools.code_nav import file_outline, find_references, find_symbol, read_symbol
+from src.tools.code_nav import file_outline, find_references, find_symbol, read_symbol, repo_map
 from src.tools.ui import inspect_ui, serve_app
 from src.tools.paths import normalize_shell_command, normalize_workspace_path
 
@@ -43,6 +43,7 @@ _TOOLS: dict[str, Callable[..., dict[str, Any]]] = {
     "find_symbol":        lambda args: find_symbol(**args),
     "find_references":    lambda args: find_references(**args),
     "read_symbol":        lambda args: read_symbol(**args),
+    "repo_map":           lambda args: repo_map(**args),
 }
 
 AVAILABLE_TOOLS = list(_TOOLS.keys())

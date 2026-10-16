@@ -90,6 +90,10 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "required": {"name": str},
         "optional": {"file_path": str},
     },
+    "repo_map": {
+        "required": {},
+        "optional": {"focus_files": list, "budget_tokens": int},
+    },
     "project_info": {
         "required": {},
         "optional": {"max_entries": int},
@@ -160,6 +164,11 @@ _ARG_ALIASES: dict[str, dict[str, str]] = {
     "file_outline": {
         "path": "file_path",
         "file": "file_path",
+    },
+    "repo_map": {
+        "files": "focus_files",
+        "focus": "focus_files",
+        "budget": "budget_tokens",
     },
     "read_symbol": {
         "symbol": "name",

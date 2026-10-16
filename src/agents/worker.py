@@ -34,6 +34,8 @@ from src.settings import get_settings
 from src.telemetry import span_llm_call, span_tool_call, TelemetryContext
 from src.tools import dispatch
 from src.tools.file_ops import get_created_files
+from src.code_index.repo_map import repo_map_for_workspace
+from src.code_index.sync import index_available
 from src.tools.tool_contracts import normalize_tool_args, validate_tool_call
 from src.tools.paths import normalize_workspace_path, get_workspace_root
 from src.events import EventEmitter
@@ -65,7 +67,7 @@ from src.agents.tool_diagnostics import (
     tool_failure_signature,
 )
 from src.agents.read_ledger import ReadLedger
-from src.agents.tool_feedback import render_tool_body, render_tool_feedback
+from src.agents.tool_feedback import render_tool_feedback
 
 # ---------------------------------------------------------------------------
 # Paths and configuration
@@ -216,7 +218,7 @@ def run_worker(
                 )
 
         user_turn = (
-            f"{_workspace_context_block(target_files)}\n"
+            f"{_workspace_context_block(target_files, ms.get('context_refs'))}\n"
             f"{_worker_milestone_brief(ms)}\n"
             f"{prefetch_md}"
             f"## Current Mission\n{plan.get('title', '')}\n\n"
@@ -929,9 +931,15 @@ def _prefetch_context_refs(
     return f"### Prefetched code (current contents)\n{body}\n\n", len(blocks), used
 
 
-def _workspace_context_block(target_files: list[str] | None = None) -> str:
+def _workspace_context_block(
+    target_files: list[str] | None = None,
+    context_refs: list[dict[str, Any]] | None = None,
+) -> str:
     """Build the workspace context header injected into every worker turn."""
-    tree_result = dispatch("list_directory", {"target_dir": "."})
+    root = get_workspace_root()
+    index_on = index_available(root)
+    tree_args = {"target_dir": ".", "max_depth": 2} if index_on else {"target_dir": "."}
+    tree_result = dispatch("list_directory", tree_args)
     tree = (
         tree_result.get("tree", "(empty)")
         if tree_result.get("success")
@@ -945,13 +953,28 @@ def _workspace_context_block(target_files: list[str] | None = None) -> str:
             + "\n- Other files/dirs in the tree are context only — the harness "
               "REJECTS writes to files not listed above.\n"
         )
+    repo_md = ""
+    if index_on:
+        focus = list(target_files or []) + [
+            str(ref.get("path", "")) for ref in (context_refs or []) if isinstance(ref, dict)
+        ]
+        repo = repo_map_for_workspace(
+            root,
+            focus_files=sorted({path for path in focus if path}),
+            focus_names=[],
+            budget_tokens=get_settings().runtime.context.repo_map_tokens_worker,
+        )
+        if repo is not None and repo.text:
+            print(f"  [CodeIndex] repo map {len(repo.text)} chars, {repo.files} files, {repo.elapsed_ms:.0f} ms")
+            repo_md = f"### Repo map (ranked)\n```\n{repo.text}\n```\n"
     return (
         "## Workspace Context\n"
-        f"- Project root (your cwd): `{get_workspace_root()}`\n"
+        f"- Project root (your cwd): `{root}`\n"
         "- All tool paths are relative to this directory.\n"
         "- Do NOT prefix paths with `workspace/`.\n"
         f"{targets_note}\n"
         f"### Current directory tree\n```\n{tree}\n```\n"
+        f"{repo_md}"
     )
 
 

@@ -227,6 +227,21 @@
   ```
 <!-- SKILL_END -->
 
+<!-- SKILL_START: repo_map -->
+## Skill Name: repo_map
+- **Description:** Shows a ranked map of the workspace: the files that matter most and their main classes and functions with line numbers. Files the request touches rank first, then files the rest of the codebase depends on. Available only when the code index is in use.
+- **Keywords:** map, overview, architecture, ranked, structure, important files, dependencies
+- **Parameters:**
+  - `focus_files` (list of strings, optional): Workspace-relative files to rank first.
+  - `budget_tokens` (integer, optional): Approximate size of the map (200-2000, default 1000).
+- **Returns:** `repo map: N files`, then file paths followed by indented `L<line> <signature>` rows.
+- **When to use:** Orienting in an unfamiliar part of the codebase before searching. Use the map to pick files, then `file_outline` or `read_symbol`.
+- **Example:**
+  ```json
+  {"tool": "repo_map", "args": {"focus_files": ["src/agents/worker.py"], "budget_tokens": 800}, "reasoning": "Seeing what the worker depends on before editing it."}
+  ```
+<!-- SKILL_END -->
+
 <!-- SKILL_START: run_pytest -->
 ## Skill Name: run_pytest
 - **Description:** Runs the Python test suite (pytest) on a targeted test file or directory. Captures stdout, stderr, and exit code.

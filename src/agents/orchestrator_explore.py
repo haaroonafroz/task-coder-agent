@@ -20,6 +20,8 @@ from src.telemetry import span_llm_call, span_tool_call, TelemetryContext
 from src.tools import dispatch
 from src.tools.tool_contracts import normalize_tool_args, validate_tool_call
 from src.agents.llm_stream_events import stream_context_for
+from src.code_index.repo_map import repo_map_for_workspace
+from src.code_index.sync import index_available
 from src.tools.code_nav import active_nav_tools, code_nav_tools_md
 
 _ORCHESTRATOR_READ_TOOLS = frozenset({
@@ -45,6 +47,7 @@ _FILE_PATH_RE = re.compile(
     r"""['"`]?([\w./-]+\.(?:html|htm|py|js|jsx|ts|tsx|json|md|css|yaml|yml|toml|xml|vue))['"`]?""",
     re.IGNORECASE,
 )
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 _QUOTED_RE = re.compile(r"""['"]([^'"]{3,80})['"]""")
 _PORT_RE = re.compile(r"\b(?:localhost|127\.0\.0\.1):\d{2,5}\b")
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+")
@@ -122,7 +125,7 @@ def build_workspace_orientation(
     max_grep_patterns: int = 6,
     max_matches_per_pattern: int = 8,
 ) -> str:
-    """Deterministic preflight: tree, project info, and grep hits (no full files)."""
+    """Deterministic preflight: tree, project info, repo map, and grep hits (no full files)."""
     sections: list[str] = ["## Session orientation (harness preflight)\n"]
 
     project = dispatch("project_info", {"max_entries": 80})
@@ -133,10 +136,42 @@ def build_workspace_orientation(
             f"- manifests: {', '.join(project.get('manifests') or []) or '(none)'}\n"
         )
 
-    tree = dispatch("list_directory", {"target_dir": ".", "max_depth": 4})
+    # Grep runs first: its hits focus the repo map. Sections are appended in the original order below.
+    patterns = _grep_patterns_from_request(user_request, previous_plan)[:max_grep_patterns]
+    grep_sections: list[str] = []
+    grep_files: list[str] = []
+    if patterns:
+        grep_sections.append("### Grep preflight\n")
+        for pattern in patterns:
+            result = dispatch("search_grep", {"query": pattern, "target_dir": "."})
+            if not result.get("success"):
+                continue
+            matches = result.get("matches") or []
+            if not matches:
+                grep_sections.append(f"- `{pattern}` → no matches\n")
+                continue
+            grep_files.extend(str(match.get("file", "")) for match in matches)
+            lines = []
+            for match in matches[:max_matches_per_pattern]:
+                lines.append(
+                    f"  {match.get('file')}:{match.get('line_no')}: "
+                    f"{str(match.get('text', '')).strip()[:120]}"
+                )
+            extra = int(result.get("total_matches", len(matches))) - max_matches_per_pattern
+            suffix = f"  … +{extra} more\n" if extra > 0 else ""
+            grep_sections.append(f"- `{pattern}`\n" + "\n".join(lines) + "\n" + suffix)
+
+    index_on = index_available(workspace_root)
+    tree = dispatch("list_directory", {"target_dir": ".", "max_depth": 2 if index_on else 4})
     if tree.get("success"):
-        tree_text = str(tree.get("tree", ""))[:4000]
+        tree_cap = 1500 if index_on else 4000
+        tree_text = str(tree.get("tree", ""))[:tree_cap]
         sections.append(f"### Directory tree\n```\n{tree_text}\n```\n")
+
+    if index_on:
+        repo_md = _repo_map_section(workspace_root, user_request, previous_plan, patterns, grep_files)
+        if repo_md:
+            sections.append(repo_md)
 
     if previous_plan:
         completed = [
@@ -151,28 +186,34 @@ def build_workspace_orientation(
                 + "\n"
             )
 
-    patterns = _grep_patterns_from_request(user_request, previous_plan)[:max_grep_patterns]
-    if patterns:
-        sections.append("### Grep preflight\n")
-        for pattern in patterns:
-            result = dispatch("search_grep", {"query": pattern, "target_dir": "."})
-            if not result.get("success"):
-                continue
-            matches = result.get("matches") or []
-            if not matches:
-                sections.append(f"- `{pattern}` → no matches\n")
-                continue
-            lines = []
-            for match in matches[:max_matches_per_pattern]:
-                lines.append(
-                    f"  {match.get('file')}:{match.get('line_no')}: "
-                    f"{str(match.get('text', '')).strip()[:120]}"
-                )
-            extra = int(result.get("total_matches", len(matches))) - max_matches_per_pattern
-            suffix = f"  … +{extra} more\n" if extra > 0 else ""
-            sections.append(f"- `{pattern}`\n" + "\n".join(lines) + "\n" + suffix)
-
+    sections.extend(grep_sections)
     return "\n".join(sections)
+
+
+def _repo_map_section(
+    workspace_root: Path,
+    user_request: str,
+    previous_plan: Optional[dict[str, Any]],
+    patterns: list[str],
+    grep_files: list[str],
+) -> str:
+    """Ranked repo map focused on grep hits, planned files, and paths named in the request."""
+    focus: set[str] = set(grep_files)
+    focus.update(match.group(1) for match in _FILE_PATH_RE.finditer(user_request))
+    for milestone in (previous_plan or {}).get("milestones", []):
+        focus.update(str(path) for path in milestone.get("target_files") or [])
+    focus_names = [pattern for pattern in patterns if _IDENT_RE.fullmatch(pattern)]
+    budget = get_settings().runtime.context.repo_map_tokens_orchestrator
+    result = repo_map_for_workspace(
+        workspace_root,
+        focus_files=sorted(path for path in focus if path),
+        focus_names=focus_names,
+        budget_tokens=budget,
+    )
+    if result is None or not result.text:
+        return ""
+    print(f"  [CodeIndex] repo map {len(result.text)} chars, {result.files} files, {result.elapsed_ms:.0f} ms")
+    return f"### Repo map (ranked)\n```\n{result.text}\n```\n"
 
 
 def run_orchestration_explore(

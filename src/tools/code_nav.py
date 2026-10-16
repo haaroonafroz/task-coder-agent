@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from src.code_index.store import IndexStore
+from src.code_index.repo_map import repo_map_for_workspace
 from src.code_index.sync import ensure_index, index_available, index_db_path
 from src.tools.file_ops import read_file
 from src.tools.paths import get_workspace_root, normalize_workspace_path
 
-CODE_NAV_TOOLS = ("file_outline", "find_symbol", "find_references", "read_symbol")
+CODE_NAV_TOOLS = ("file_outline", "find_symbol", "find_references", "read_symbol", "repo_map")
 _FRESH_TTL = 2.0
 _OUTLINE_MAX = 150
 _FIND_MAX = 20
@@ -187,6 +188,17 @@ def read_symbol(name: str, file_path: Optional[str] = None) -> dict[str, Any]:
     return result
 
 
+def repo_map(focus_files: Optional[list] = None, budget_tokens: int = 1000) -> dict[str, Any]:
+    """Ranked file and symbol map of the workspace, personalised toward ``focus_files``."""
+    root = _root()
+    budget = max(200, min(int(budget_tokens), 2000))
+    focus = [normalize_workspace_path(str(p)) for p in (focus_files or []) if str(p).strip()]
+    result = repo_map_for_workspace(root, focus_files=focus, focus_names=[], budget_tokens=budget)
+    if result is None:
+        return dict(_UNAVAILABLE)
+    return {"success": True, "map": result.text, "files": result.files, "budget_tokens": budget}
+
+
 def code_nav_tools_md(root: Optional[Path] = None) -> str:
     """Prompt rows for the navigation tools, or "" when the index is not in use."""
     root = root or _root()
@@ -197,7 +209,8 @@ def code_nav_tools_md(root: Optional[Path] = None) -> str:
         "| `file_outline` | Classes and functions in a Python file, with line ranges (`file_path`) |\n"
         "| `find_symbol` | Where a name is defined (`name`, optional `kind`) |\n"
         "| `find_references` | Call and import sites of a name (`name`, optional `max_results`) |\n"
-        "| `read_symbol` | Body of one function or class (`name`, optional `file_path`) |\n\n"
+        "| `read_symbol` | Body of one function or class (`name`, optional `file_path`) |\n"
+        "| `repo_map` | Ranked map of files and main symbols (optional `focus_files`, `budget_tokens`) |\n\n"
         "For large Python files, use `file_outline` then `read_symbol` instead of reading the whole file.\n"
     )
 

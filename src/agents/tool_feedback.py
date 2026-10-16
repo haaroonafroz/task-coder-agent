@@ -81,6 +81,10 @@ def _render_find_references(result: dict[str, Any], limit: int) -> str:  # noqa:
     return "\n".join(lines)
 
 
+def _render_repo_map(result: dict[str, Any], limit: int) -> str:  # noqa: ARG001
+    return f"repo map: {result.get('files', 0)} files\n{result.get('map', '')}"
+
+
 def _render_read_file(result: dict[str, Any], limit: int) -> str:
     """Header, then as many whole lines as fit in ``limit``, then a footer.
 
@@ -178,6 +182,7 @@ _TEXT_RENDERERS: dict[str, Callable[[dict[str, Any], int], str]] = {
     "file_outline": _render_outline,
     "find_symbol": _render_find_symbol,
     "find_references": _render_find_references,
+    "repo_map": _render_repo_map,
     "list_directory": _render_list_directory,
     "search_grep": _render_search_grep,
 }
