@@ -32,10 +32,13 @@ from src.agents.utils import parse_json_from_text, validate_plan_payload
 from src.agents.plan_ops import apply_plan_patch, PlanPatchError
 from src.agents.llm_stream_events import stream_context_for
 from src.agents.orchestrator_explore import (
+    _workspace_has_meaningful_code,
     build_workspace_orientation,
     run_orchestration_explore,
     should_explore,
 )
+from src.decision import decide, finalize as finalize_decision
+from src.decision import context as decision_context
 from src.events import EventEmitter
 
 # ---------------------------------------------------------------------------
@@ -186,6 +189,38 @@ def run_orchestration(
             print("  [Orchestrator] Empty plan.json ignored — generating new plan.")
 
     explore, explore_mode = should_explore(run_kind, workspace_root)
+    legacy_explore_mode = explore_mode
+    explore_decision = None
+    if (
+        workspace_root is not None
+        and workspace_root.exists()
+        and get_settings().runtime.orchestrator_explore_enabled
+    ):
+        explore_decision = decide(
+            "explore_mode",
+            decision_context.explore_state(
+                run_kind=run_kind,
+                has_meaningful_code=_workspace_has_meaningful_code(workspace_root),
+                triage_route=str((triage_report or {}).get("route", "unknown")),
+                triage_confidence=str((triage_report or {}).get("confidence", "unknown")),
+                candidate_file_count=len((triage_report or {}).get("candidate_files", []) or []),
+                has_escalation_brief=bool((triage_report or {}).get("escalation_brief_text")),
+                completed_milestones=sum(
+                    1 for m in (previous_plan or {}).get("milestones", [])
+                    if m.get("status") == "completed"
+                ),
+                total_milestones=len((previous_plan or {}).get("milestones", []) or []),
+                request=user_request,
+            ),
+        )
+        if explore_decision.acted:
+            explore = explore_decision.label != "none"
+            explore_mode = explore_decision.label
+    if explore_decision is not None:
+        finalize_decision(
+            explore_decision,
+            legacy_label=None if explore_decision.acted else legacy_explore_mode,
+        )
     orientation_block = ""
     if explore and workspace_root is not None:
         orientation_block = build_workspace_orientation(

@@ -14,7 +14,7 @@ dynamic = ["dependencies"]
 missions = "src.cli:main"
 
 [tool.setuptools]
-packages = ["src", "src.agents", "src.api", "src.api.routers", "src.sandbox", "src.tools", "src.workspace", "src.evals", "src.settings"]
+packages = ["src", "src.agents", "src.api", "src.api.routers", "src.sandbox", "src.tools", "src.workspace", "src.evals", "src.settings", "src.decision", "src.decision.backends"]
 
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements.txt"] }

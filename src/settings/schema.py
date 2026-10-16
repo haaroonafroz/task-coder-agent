@@ -191,6 +191,37 @@ class MemorySettings(BaseModel):
     backend: MemoryBackendName = "json"
 
 
+DecisionMode = Literal["off", "shadow", "active"]
+DecisionGateMetric = Literal["probability", "confidence"]
+
+
+class DecisionNodeSettings(BaseModel):
+    """Per-decision-point override. ``threshold=None`` uses the node default."""
+
+    mode: DecisionMode = "shadow"
+    threshold: Optional[float] = None
+    gate_metric: DecisionGateMetric = "probability"
+
+
+class DecisionSettings(BaseModel):
+    """Decision-model integration (src/decision). Off unless explicitly enabled.
+
+    ``shadow`` runs the model and logs its answer next to the existing LLM/rule
+    decision. ``active`` lets the model act only on the labels each node marks
+    as safe to act on alone; every human-decision pause is outside the nodes.
+    """
+
+    enabled: bool = False
+    backend: Literal["openai_decisions"] = "openai_decisions"
+    provider_id: str = "openai"
+    model: str = "gpt-6-luna"
+    timeout_ms: int = 3000
+    # Sending repo contents (paths, diffs, error output) to the cloud is opt-in
+    # for attached external workspaces. Managed workspaces are always eligible.
+    allow_external_workspaces: bool = False
+    nodes: dict[str, DecisionNodeSettings] = Field(default_factory=dict)
+
+
 class MissionsSettings(BaseModel):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     roles: RolesSettings = Field(default_factory=RolesSettings)
@@ -199,6 +230,7 @@ class MissionsSettings(BaseModel):
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
+    decision: DecisionSettings = Field(default_factory=DecisionSettings)
 
     def provider(self, provider_id: str) -> Optional[ProviderConfig]:
         for item in self.llm.providers:
