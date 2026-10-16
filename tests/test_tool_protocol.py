@@ -130,6 +130,14 @@ def test_failure_classifier_prioritizes_policy_and_timeout() -> None:
     }) == "timeout"
 
 
+def _rg_match(path: str, line: int, text: str) -> str:
+    import json
+
+    return json.dumps({"type": "match", "data": {
+        "path": {"text": path}, "lines": {"text": text + "\\n"}, "line_number": line,
+    }})
+
+
 def test_search_grep_filters_sensitive_files_from_rg_results(tmp_path, monkeypatch) -> None:
     import src.tools.system_ops as system_ops
 
@@ -139,11 +147,11 @@ def test_search_grep_filters_sensitive_files_from_rg_results(tmp_path, monkeypat
         "_run_argv",
         lambda *args, **kwargs: {
             "returncode": 0,
-            "stdout": (
-                "src/app.py:1:API endpoint\n"
-                "secrets.json:2:API_KEY=should-not-leak\n"
-                "credentials.json:3:password=should-not-leak"
-            ),
+            "stdout": "\n".join([
+                _rg_match("src/app.py", 1, "API endpoint"),
+                _rg_match("secrets.json", 2, "API_KEY=should-not-leak"),
+                _rg_match("credentials.json", 3, "password=should-not-leak"),
+            ]),
             "stderr": "",
         },
     )

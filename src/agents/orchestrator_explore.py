@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from src.agents.tool_diagnostics import compact_event_args, event_diagnostics
+from src.agents.read_ledger import ReadLedger
 from src.agents.tool_feedback import render_tool_feedback
 from src.agents.utils import parse_agent_turn, validate_plan_payload, trim_conversation
 from src.events import EventEmitter
@@ -55,7 +56,7 @@ You must NOT modify files — planning only.
 
 | Tool | Purpose |
 |------|---------|
-| `search_grep` | Find symbols, strings, URLs — **use this first** |
+| `search_grep` | Find symbols, strings, URLs — **use this first**. `files_only` lists matching files with counts; `context` (0–3) adds surrounding lines |
 | `read_file` | Read a slice (`offset`, `limit` lines) after grep narrows the target |
 | `list_directory` | Directory tree |
 | `project_info` | Ecosystem manifests and bounded file list |
@@ -64,6 +65,7 @@ You must NOT modify files — planning only.
 
 Rules:
 - **grep before read** — never read a whole large file without grep first.
+- Use `files_only` to find where something lives, then `read_file` with `offset`/`limit` on that file.
 - `read_file` must use `offset` and `limit` unless the file is tiny (<80 lines).
 - `target_files` in the final plan must be files you found via these tools.
 - Acceptance criteria describe observable behavior, not line numbers.
@@ -165,7 +167,7 @@ def build_workspace_orientation(
                     f"  {match.get('file')}:{match.get('line_no')}: "
                     f"{str(match.get('text', '')).strip()[:120]}"
                 )
-            extra = len(matches) - max_matches_per_pattern
+            extra = int(result.get("total_matches", len(matches))) - max_matches_per_pattern
             suffix = f"  … +{extra} more\n" if extra > 0 else ""
             sections.append(f"- `{pattern}`\n" + "\n".join(lines) + "\n" + suffix)
 
@@ -232,6 +234,7 @@ def run_orchestration_explore(
     )
 
     conversation: list[dict[str, Any]] = [{"role": "user", "content": user_turn}]
+    read_ledger = ReadLedger.from_settings(16)
     tool_call_count = 0
     non_json_retries = 0
 
@@ -343,6 +346,8 @@ def run_orchestration_explore(
             started = time.perf_counter()
             with span_tool_call(tool_name, "orchestrator_explore", session=session):
                 tool_result = dispatch(tool_name, tool_args)
+            if tool_name == "read_file":
+                tool_result = read_ledger.observe(tool_args, tool_result, len(conversation))
             tool_call_count += 1
             duration_ms = (time.perf_counter() - started) * 1000.0
 
@@ -364,6 +369,7 @@ def run_orchestration_explore(
             feedback = f"{call_note}\n\n{feedback}"
         conversation.append({"role": "assistant", "content": raw})
         conversation.append({"role": "user", "content": feedback})
+        read_ledger.commit(len(conversation) - 1)
 
     raise RuntimeError(
         f"Orchestrator exploration exhausted budget ({budget} tool calls) "

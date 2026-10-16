@@ -108,7 +108,7 @@ def _render_search_grep(result: dict[str, Any], limit: int) -> str:  # noqa: ARG
     total_files = result.get("total_files", 0)
     shown = result.get("match_count", 0)
     width = _context().grep_max_line_chars
-    head = f"search_grep `{query}`: {total_matches} matches in {total_files} files (showing {shown})"
+    head = f"search_grep `{query}`: {total_matches} matching lines in {total_files} files (showing {shown})"
 
     if "files" in result:
         lines = [head]

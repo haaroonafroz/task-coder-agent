@@ -4,9 +4,9 @@
 - **Keywords:** read, file, content, inspect
 - **Parameters:**
   - `file_path` (string): Workspace-relative path of the file to read (e.g. `src/utils.py`).
--  - `offset` (integer, optional): One-based line number to start from.
--  - `limit` (integer, optional): Maximum number of lines to return.
-- **Returns:** String content of the file or an error message if the file does not exist.
+  - `offset` (integer, optional): One-based line number to start from.
+  - `limit` (integer, optional): Maximum number of lines to return.
+- **Returns:** Header `path L<start>-<end> of <total>`, then the lines. Each call returns at most about 100 lines. If the file continues, the last line says `[truncated - continue with read_file offset=N]`; call again with that `offset`. Or an error message if the file does not exist.
 - **When to use:** Before any write or patch operation; when validating that a file was correctly written; when debugging unexpected behaviour.
 - **Example:**
   ```json
@@ -150,16 +150,21 @@
 
 <!-- SKILL_START: search_grep -->
 ## Skill Name: search_grep
-- **Description:** Performs a regex-based keyword search across all files in the workspace and returns matching lines with their file paths and line numbers.
+- **Description:** Performs a regex-based keyword search across the workspace and returns matching lines grouped by file, with line numbers. Output is capped; the summary line gives the true totals.
 - **Keywords:** search, grep, regex, find
 - **Parameters:**
-  - `query` (string): Python regex pattern to search for.
+  - `query` (string): Regex pattern to search for.
   - `target_dir` (string, optional): Restrict search to this directory (default: `.`).
-- **Returns:** Matching lines grouped by file path and line number.
-- **When to use:** Finding where a function or class is defined; locating all usages of a variable; checking if an import already exists.
+  - `files_only` (boolean, optional): Return only matching file names with match counts. Use this first to find where something lives.
+  - `context` (integer, optional): Lines of context around each match, 0-3.
+  - `glob` (string, optional): Only search files whose name matches, e.g. `*.py`.
+  - `ignore_case` (boolean, optional): Case-insensitive matching.
+  - `max_results` (integer, optional): Cap on returned matches.
+- **Returns:** `search_grep ...: N matching lines in M files (showing K)`, then each file followed by `line: text` rows.
+- **When to use:** Finding where a function or class is defined; locating all usages of a variable; checking if an import already exists. After `files_only` finds a file, use `read_file` with `offset`/`limit` on it.
 - **Example:**
   ```json
-  {"tool": "search_grep", "args": {"query": "def validate_input", "target_dir": "/src"}, "reasoning": "Checking if validate_input already exists before creating it."}
+  {"tool": "search_grep", "args": {"query": "def validate_input", "target_dir": "src", "files_only": true}, "reasoning": "Checking which files already define validate_input."}
   ```
 <!-- SKILL_END -->
 

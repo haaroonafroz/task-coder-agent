@@ -16,12 +16,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional
 
+from src.settings import get_settings
 from src.tools.paths import (
     get_workspace_root,
     is_sensitive_workspace_path,
     normalize_workspace_path,
     resolve_workspace_path,
 )
+
+# Characters reserved in a read_file result for the header and footer lines.
+_READ_FRAME_CHARS = 300
 
 
 _ALLOW_TEST_EDITS = False
@@ -161,6 +165,24 @@ def _path_info(abs_path: Path) -> dict[str, str]:
 # read_file
 # ---------------------------------------------------------------------------
 
+def _take_within_budget(candidates: list[str], max_chars: int) -> list[str]:
+    """Whole lines from the front of ``candidates`` that fit in ``max_chars``.
+
+    Always returns at least one line. A single line longer than the budget is
+    cut and marked, so the caller can still advance to the next line.
+    """
+    selected: list[str] = []
+    used = 0
+    for line in candidates:
+        if used + len(line) > max_chars:
+            break
+        selected.append(line)
+        used += len(line)
+    if not selected and candidates:
+        first = candidates[0]
+        selected = [first[:max_chars] + " [line truncated]\n"]
+    return selected
+
 def read_file(
     file_path: str,
     offset: int = 1,
@@ -202,16 +224,28 @@ def read_file(
         _READ_THIS_MILESTONE.add(_path_info(target)["workspace_relative_path"])
         lines = content.splitlines(keepends=True)
         start = max(1, int(offset))
+        begin = start - 1
         if limit is None:
-            selected = lines[start - 1:]
+            candidates = lines[begin:]
         else:
-            selected = lines[start - 1:start - 1 + max(0, int(limit))]
+            candidates = lines[begin:begin + max(0, int(limit))]
+
+        ctx = get_settings().runtime.context
+        if ctx.text_tool_results:
+            selected = _take_within_budget(candidates, max(1, ctx.tool_result_max_chars - _READ_FRAME_CHARS))
+        else:
+            selected = candidates
+
+        end_line = start + len(selected) - 1 if selected else start - 1
+        truncated = bool(selected) and end_line < len(lines)
         return {
             "success": True,
             "content": "".join(selected),
             "start_line": start,
-            "end_line": start + len(selected) - 1 if selected else start - 1,
+            "end_line": end_line,
             "total_lines": len(lines),
+            "truncated": truncated,
+            "next_offset": end_line + 1 if truncated else None,
             **_path_info(target),
         }
     except Exception as exc:

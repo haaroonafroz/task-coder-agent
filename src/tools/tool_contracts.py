@@ -29,7 +29,14 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "search_grep": {
         "required": {"query": str},
-        "optional": {"target_dir": str, "max_results": int},
+        "optional": {
+            "target_dir": str,
+            "max_results": int,
+            "context": int,
+            "files_only": bool,
+            "glob": str,
+            "ignore_case": bool,
+        },
     },
     "run_pytest": {
         "required": {"test_path": str},
@@ -141,6 +148,9 @@ _ARG_ALIASES: dict[str, dict[str, str]] = {
         "text": "query",
         "keyword": "query",
         "regex": "query",
+        "case_insensitive": "ignore_case",
+        "include": "glob",
+        "files": "files_only",
     },
     "write_file": {
         "path": "file_path",

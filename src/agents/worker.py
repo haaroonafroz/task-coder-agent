@@ -63,6 +63,7 @@ from src.agents.tool_diagnostics import (
     event_diagnostics,
     tool_failure_signature,
 )
+from src.agents.read_ledger import ReadLedger
 from src.agents.tool_feedback import render_tool_feedback
 
 # ---------------------------------------------------------------------------
@@ -158,6 +159,7 @@ def run_worker(
     token_budget = max_tokens or _worker_role().max_tokens
     batch_cap = rt.max_worker_batch_calls
     history_turns = rt.max_worker_history_turns
+    read_ledger = ReadLedger.from_settings(history_turns)
     autorun_max = rt.worker_contract_autorun_max
     same_fail = rt.max_same_tool_failures
     consec_fail = rt.max_consecutive_tool_failures
@@ -545,6 +547,8 @@ def run_worker(
             else:
                 with span_tool_call(tool_name, ms_id, session=session):
                     tool_result = dispatch(tool_name, tool_args)
+            if tool_name == "read_file":
+                tool_result = read_ledger.observe(tool_args, tool_result, len(conversation))
 
             if tool_name == "serve_app":
                 action = str(tool_args.get("action", "start")).lower().strip()
@@ -666,6 +670,7 @@ def run_worker(
 
         conversation.append({"role": "assistant", "content": raw})
         conversation.append({"role": "user", "content": next_msg})
+        read_ledger.commit(len(conversation) - 1)
 
         if breaker_reason:
             if emitter:

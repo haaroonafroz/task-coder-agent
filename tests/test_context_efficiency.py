@@ -245,3 +245,56 @@ def test_diff_truncation_is_tail_heavy(monkeypatch) -> None:
     assert "line-0599" in block  # the fix attempt at the tail survives
     assert "line-0000" in block  # small head kept for context
     assert "line-0300" not in block  # middle truncated away
+
+
+# ---------------------------------------------------------------------------
+# read_file: line-aligned budget and continuation hints
+# ---------------------------------------------------------------------------
+
+def _set_budget(monkeypatch, *, chars: int = 4000, text: bool = True) -> None:
+    from src.settings import get_settings
+
+    context = get_settings().runtime.context
+    monkeypatch.setattr(context, "tool_result_max_chars", chars)
+    monkeypatch.setattr(context, "text_tool_results", text)
+
+
+def test_read_file_budget_pages_long_file(ws: Path, monkeypatch) -> None:
+    _set_budget(monkeypatch, chars=2000)
+    (ws / "big.py").write_text("".join(f"value_{i} = {i}\n" for i in range(1, 1001)), encoding="utf-8")
+    first = file_ops.read_file("big.py")
+    assert first["success"] is True
+    assert first["truncated"] is True
+    assert first["next_offset"] == first["end_line"] + 1
+    assert len(first["content"]) <= 2000 - 300
+    assert first["content"].splitlines()[0] == "value_1 = 1"
+
+    second = file_ops.read_file("big.py", offset=first["next_offset"])
+    assert second["start_line"] == first["next_offset"]
+    assert second["content"].splitlines()[0] == f"value_{first['next_offset']} = {first['next_offset']}"
+
+
+def test_read_file_short_file_is_not_truncated(ws: Path, monkeypatch) -> None:
+    _set_budget(monkeypatch)
+    (ws / "small.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    result = file_ops.read_file("small.py")
+    assert result["truncated"] is False
+    assert result["next_offset"] is None
+    assert result["end_line"] == 2
+
+
+def test_read_file_flag_off_keeps_whole_file_default(ws: Path, monkeypatch) -> None:
+    _set_budget(monkeypatch, text=False)
+    (ws / "big.py").write_text("".join(f"v{i}\n" for i in range(1, 1001)), encoding="utf-8")
+    result = file_ops.read_file("big.py")
+    assert result["truncated"] is False
+    assert result["end_line"] == 1000
+
+
+def test_read_file_single_huge_line_is_cut_and_advances(ws: Path, monkeypatch) -> None:
+    _set_budget(monkeypatch, chars=800)
+    (ws / "min.js").write_text("x" * 5000 + "\nnext()\n", encoding="utf-8")
+    result = file_ops.read_file("min.js")
+    assert result["truncated"] is True
+    assert "[line truncated]" in result["content"]
+    assert result["next_offset"] == 2

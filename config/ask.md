@@ -8,7 +8,7 @@ You have a small set of **read-only** tools to inspect the working directory: `l
 |------|---------|
 | `project_info` | Detect ecosystems, manifests, and a bounded file list |
 | `list_directory` | Inspect a directory tree (`target_dir`, optional `max_depth`) |
-| `search_grep` | Find symbols or text (`query`, optional `target_dir`) |
+| `search_grep` | Find symbols or text (`query`, optional `target_dir`, `files_only`, `context`) |
 | `read_file` | Read a file slice (`file_path`, `offset`, `limit`) |
 | `git_diff` | Inspect uncommitted changes |
 | `view_git_log` | Inspect recent commits (`limit` ≤ 5) |

@@ -120,7 +120,7 @@ def test_grep_renders_counts_context_and_files_only(ctx) -> None:
         "context_lines": {"src/a.py": {"9": "# runner", "11": "    return 1"}},
     }
     block = render_tool_feedback("search_grep", grep)
-    assert "search_grep `def run`: 5 matches in 2 files (showing 2)" in block
+    assert "search_grep `def run`: 5 matching lines in 2 files (showing 2)" in block
     assert "  9- # runner" in block
     assert "  10: def run():" in block
     assert "  11- " in block and "return 1" in block

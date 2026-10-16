@@ -20,6 +20,7 @@ from src.agents.briefs import (
 )
 from src.agents.llm_stream_events import stream_context_for
 from src.agents.tool_diagnostics import compact_event_args, event_diagnostics, redact_text
+from src.agents.read_ledger import ReadLedger
 from src.agents.tool_feedback import render_tool_feedback
 from src.agents.utils import parse_agent_turn, trim_conversation
 from src.events import EventEmitter
@@ -222,6 +223,7 @@ def run_ask(
         recent_messages=recent_messages,
     )
     conversation: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+    read_ledger = ReadLedger.from_settings(16)
 
     tool_calls = 0
     invalid_json = 0
@@ -316,6 +318,8 @@ def run_ask(
                     with span_tool_call(tool_name, "ask", session=telemetry):
                         tool_result = dispatch(tool_name, args)
                     duration_ms = (time.perf_counter() - started) * 1000.0
+                    if tool_name == "read_file":
+                        tool_result = read_ledger.observe(args, tool_result, len(conversation))
 
             tool_calls += 1
             if emitter:
@@ -347,6 +351,7 @@ def run_ask(
                 ),
             },
         ])
+        read_ledger.commit(len(conversation) - 1)
 
     # Budget exhausted: force a final prose answer from what we've gathered.
     ensure_not_cancelled(cancel_check)
