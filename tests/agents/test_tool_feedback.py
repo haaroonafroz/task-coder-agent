@@ -148,3 +148,35 @@ def test_ask_feedback_masks_secrets(ctx) -> None:
     block = _ask_feedback_block("read_file", _read_result(lines))
     assert "sk_abcdefgh123" not in block
     assert "[REDACTED]" in block
+
+
+def test_multiple_gaps_and_continuation_use_original_line_numbers(ctx):
+    from src.agents.tool_feedback import render_read_block
+
+    result = _read_result([f"value_{n:03} = {n}\n" for n in range(1, 101)])
+    visible = {*range(1, 11), *range(21, 41), *range(51, 61), *range(75, 96)}
+    full = render_read_block("read_file", result, visible, limit=4000)
+    assert full.referenced == visible
+    assert full.shown == set(range(1, 101)) - visible
+    assert "L1-10, L21-40, L51-60, L75-95" in full.text
+    for gap in ["L11-20", "L41-50", "L61-74", "L96-100"]:
+        assert gap in full.text
+    assert "value_025" not in full.text
+    page = render_read_block("read_file", result, visible, limit=450)
+    assert len(page.text) <= 450
+    assert page.referenced == visible
+    assert page.next_offset == min(full.shown - page.shown)
+    assert f"offset={page.next_offset}]" in page.text
+    assert page.shown == {n for n in full.shown if f"value_{n:03} =" in page.text}
+
+
+def test_renderer_does_not_credit_partial_or_redacted_lines(ctx):
+    from src.agents.tool_feedback import render_read_block
+
+    result = _read_result(["keep\n", "password=secret123\n", "tail\n"])
+    page = render_read_block("read_file", result, set(), limit=4000, mask=True)
+    assert page.shown == {1, 3} and "secret123" not in page.text
+    long = _read_result(["a" * 5000 + "\n", "second\n"], start=20)
+    clipped = render_read_block("read_file", long, set(), limit=190)
+    assert not clipped.shown and clipped.next_offset == 20
+    assert "offset=20]" in clipped.text and len(clipped.text) <= 190

@@ -161,7 +161,7 @@ def _line_text(root: Path, rel: str, line: int, cache: dict[str, list[str]]) -> 
     return text if len(text) <= _REF_TEXT_MAX else text[: _REF_TEXT_MAX - 1] + "…"
 
 
-def read_symbol(name: str, file_path: Optional[str] = None) -> dict[str, Any]:
+def read_symbol(name: str, file_path: Optional[str] = None, fresh: bool = False) -> dict[str, Any]:
     """Body of one definition, read through ``read_file`` so budgets and paging apply."""
     root = _root()
     store = _ready(root)
@@ -182,7 +182,7 @@ def read_symbol(name: str, file_path: Optional[str] = None) -> dict[str, Any]:
             "hint": "Call read_symbol again with file_path set to one of the candidates.",
         }
     path, sym = sites[0]
-    result = read_file(path, offset=sym.start_line, limit=sym.end_line - sym.start_line + 1)
+    result = read_file(path, offset=sym.start_line, limit=sym.end_line - sym.start_line + 1, fresh=fresh)
     if result.get("success"):
         result["symbol"] = sym.qualname
     return result
@@ -209,7 +209,7 @@ def code_nav_tools_md(root: Optional[Path] = None) -> str:
         "| `file_outline` | Classes and functions in a Python file, with line ranges (`file_path`) |\n"
         "| `find_symbol` | Where a name is defined (`name`, optional `kind`) |\n"
         "| `find_references` | Call and import sites of a name (`name`, optional `max_results`) |\n"
-        "| `read_symbol` | Body of one function or class (`name`, optional `file_path`) |\n"
+        "| `read_symbol` | Body of one function or class (`name`, optional `file_path`, `fresh` to resend) |\n"
         "| `repo_map` | Ranked map of files and main symbols (optional `focus_files`, `budget_tokens`) |\n\n"
         "For large Python files, use `file_outline` then `read_symbol` instead of reading the whole file.\n"
     )

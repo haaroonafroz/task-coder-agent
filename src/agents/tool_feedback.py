@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+from dataclasses import dataclass, replace
+from itertools import groupby
 from typing import Any, Callable, Optional
 
-from src.agents.tool_diagnostics import compact_tool_result
+from src.agents.tool_diagnostics import compact_tool_result, redact_text
 from src.settings import get_settings
 
 # Keys dropped from JSON bodies of file tools: absolute paths are noise for
@@ -85,48 +88,115 @@ def _render_repo_map(result: dict[str, Any], limit: int) -> str:  # noqa: ARG001
     return f"repo map: {result.get('files', 0)} files\n{result.get('map', '')}"
 
 
-def _render_read_file(result: dict[str, Any], limit: int) -> str:
-    """Header, then as many whole lines as fit in ``limit``, then a footer.
+@dataclass(frozen=True)
+class ReadPage:
+    text: str
+    shown: frozenset[int] = frozenset()
+    referenced: frozenset[int] = frozenset()
+    next_offset: int | None = None
 
-    The footer must survive: it tells the model where to continue. When lines
-    are dropped here, ``end`` and ``next_offset`` describe what was actually kept.
-    """
+
+def _spans(numbers: list[int]):
+    """Group sorted line numbers into inclusive ranges."""
+    for _, group in groupby(enumerate(numbers), key=lambda item: item[1] - item[0]):
+        span = [n for _, n in group]
+        yield span[0], span[-1]
+
+
+def _read_page(
+    result: dict, limit: int, visible: set[int], *, mask: bool = False,
+) -> ReadPage:
+    """Budget headers, missing spans and the continuation together."""
     path = result.get("workspace_relative_path", "?")
     start = int(result.get("start_line", 1) or 1)
-    end = int(result.get("end_line", start - 1))
     total = result.get("total_lines", 0)
     suffix = f" ({result['symbol']})" if result.get("symbol") else ""
-    if end < start:
-        return f"{path} (no lines in range; file has {total} lines){suffix}"
+    content = result.get("content", "")
+    original = content.splitlines()
+    if not original:
+        return ReadPage(f"{path} (no lines in range; file has {total} lines){suffix}"[:limit])
 
-    content = str(result.get("content", ""))
-    if content.endswith("\n"):
-        content = content[:-1]
-    lines = content.split("\n")
-    more_after = bool(result.get("truncated") and result.get("next_offset"))
-    full_header = f"{path} L{start}-{start + len(lines) - 1} of {total}{suffix}"
-    full = "\n".join([full_header, content] + ([_footer(result["next_offset"])] if more_after else []))
-    if len(full) <= limit:
+    # Mask before fitting. A substitution can change length or even span a newline.
+    lines = redact_text(content, limit=sys.maxsize).splitlines() if mask else original
+    end = start + len(original) - 1
+    certain = (
+        len(lines) == len(original) and end == result.get("end_line")
+        and not getattr(result, "partial", False)
+    )
+    if not certain:
+        visible = set()
+    eligible = {start + i for i, line in enumerate(lines) if certain and line == original[i]}
+    numbers = range(start, start + len(lines))
+    known = sorted(eligible.intersection(visible))
+    missing = [n for n in numbers if n not in visible or n not in eligible]
+    more = result.get("next_offset") if result.get("truncated") else None
+    prefix = ""
+    if known:
+        spans = ", ".join(f"L{a}-{b}" for a, b in _spans(known))
+        prefix = f"{path}{suffix} already visible: {spans}."
+        if not missing:
+            prefix = f"Unchanged: {prefix} Content not repeated."
+
+    def compose(count: int) -> ReadPage:
+        parts = [prefix] if prefix else []
+        for first, last in _spans(missing[:count]):
+            parts.append(f"{path} L{first}-{last} of {total}{suffix}")
+            parts.extend(lines[first - start:last - start + 1])
+        offset = missing[count] if count < len(missing) else more
+        if offset:
+            parts.append(_footer(offset))
+        return ReadPage(
+            "\n".join(parts), frozenset(eligible.intersection(missing[:count])),
+            frozenset(known), offset,
+        )
+
+    full = compose(len(missing))
+    if len(full.text) <= limit:
         return full
+    # Reserve the footer while finding the largest prefix of complete lines.
+    low, high = 0, len(missing)
+    while low + 1 < high:
+        mid = (low + high) // 2
+        if len(compose(mid).text) <= limit:
+            low = mid
+        else:
+            high = mid
+    if low:
+        return compose(low)
+    if known:
+        # Many disjoint pointers may cost more than an ordinary read.
+        return _read_page(result, limit, set(), mask=mask)
+    footer = _footer(start)
+    header = f"{path} L{start} (partial)\n"
+    room = limit - len(header) - len(footer) - 1
+    if room > 0 and lines:
+        return ReadPage(header + lines[0][:room] + "\n" + footer, next_offset=start)
+    return ReadPage((footer if len(footer) <= limit else f"offset={start}")[:limit], next_offset=start)
 
-    # Reserve room for the longest footer this could need, then keep whole lines.
-    reserve = len(_footer(start + len(lines))) + 1
-    room = limit - len(full_header) - 1 - reserve
-    kept: list[str] = []
-    used = 0
-    for line in lines:
-        cost = len(line) + 1
-        if used + cost > room:
-            break
-        kept.append(line)
-        used += cost
-    if not kept and lines and room > 0:
-        kept = [lines[0][:room]]  # one line longer than the whole budget
 
-    kept_end = start + len(kept) - 1
-    next_offset = result.get("next_offset") if (more_after and len(kept) == len(lines)) else kept_end + 1
-    header = f"{path} L{start}-{kept_end} of {total}{suffix}"
-    return "\n".join([header, "\n".join(kept), _footer(next_offset)])
+def _render_read_file(result: dict[str, Any], limit: int) -> str:
+    return _read_page(result, limit, set()).text
+
+
+def render_read_block(
+    tool: str, result: dict, visible: set[int], *, limit: int, mask: bool = False,
+) -> ReadPage:
+    """Return exactly the model-facing block and its complete, unmasked lines."""
+    header = f"Tool result for `{tool}`:\n"
+    fence = _fence_for(result["content"])
+    room = max(0, limit - len(header) - 2 * len(fence) - len("text\n\n"))
+    page = _read_page(result, room, visible, mask=mask)
+    block = f"{header}{fence}text\n{page.text}\n{fence}"
+    if mask:
+        masked = redact_text(block, limit=sys.maxsize)
+        if masked != block:
+            # A mask crossing a header boundary invalidates the page mapping.
+            if page.referenced:
+                return render_read_block(tool, result, set(), limit=limit, mask=True)
+            return ReadPage(masked[:limit], next_offset=page.next_offset)
+    if len(block) > limit:
+        return ReadPage(page.text[:limit], next_offset=page.next_offset)
+    return replace(page, text=block)
 
 
 def _render_list_directory(result: dict[str, Any], limit: int) -> str:  # noqa: ARG001

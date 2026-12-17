@@ -281,6 +281,18 @@ the prompt is counted again. History changes only after a successful call.
 The legacy `max_worker_history_turns` setting no longer caps live conversations.
 Tool-call and retry limits still apply.
 
+With `runtime.context.read_file_dedupe` and `text_tool_results` enabled,
+`read_file` and `read_symbol` share coverage of complete lines in the current
+conversation. A read of lines 61–100 after lines 1–80 returns a pointer to
+61–80 and the text of 81–100. Set `"fresh": true` in the tool arguments to
+request all lines again within the normal output limit. The harness still
+reads the file to check its version and apply the rewrite policy.
+
+Worker and hotfix retries reuse visible lines only within the original
+in-memory conversation, role, workspace and milestone. Any change to the
+file contents invalidates prior coverage. Partial lines and masked secrets
+never grant coverage. The legacy JSON renderer sends ordinary read results.
+
 The llama.cpp adapter requests a count with the serving model's chat template
 before generation. When unavailable, the client estimates from the serialized
 messages and tool descriptions using a locally cached matching tokenizer or

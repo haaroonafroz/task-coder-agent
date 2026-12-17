@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from src.llm_client import AgentRole, call_llm, ModelChoice, span_model_name
+from src.prompt_history import ReadBrief
 from src.settings import get_settings
 from src.telemetry import span_llm_call, span_tool_call, TelemetryContext
 from src.tools import dispatch
@@ -162,7 +163,13 @@ def run_worker(
     tool_budget = max_tool_calls or rt.max_worker_tool_calls
     token_budget = max_tokens or _worker_role().max_tokens
     batch_cap = rt.max_worker_batch_calls
-    read_ledger = ReadLedger.from_settings()
+    owner = (str(get_workspace_root().resolve()), agent_role, str(ms_id))
+    # Only the original pinned brief can carry coverage over a validation retry.
+    previous = prior_conversation[0] if prior_conversation and retry_count > 0 else None
+    if isinstance(previous, ReadBrief) and previous.owner != owner:
+        prior_conversation = previous = None
+    brief = previous if isinstance(previous, ReadBrief) else ReadBrief(owner)
+    read_ledger = ReadLedger.from_settings(scope=brief.scope)
     autorun_max = rt.worker_contract_autorun_max
     same_fail = rt.max_same_tool_failures
     consec_fail = rt.max_consecutive_tool_failures
@@ -202,7 +209,6 @@ def run_worker(
         if memory_constraints.strip():
             print("    [Worker] Injecting memory constraints from prior failures.")
 
-        brief = {"role": "user", "content": ""}
         prefetch_md = ""
         ctx_settings = get_settings().runtime.context
         if ctx_settings.context_refs_prefetch and ms.get("context_refs"):
@@ -566,7 +572,11 @@ def run_worker(
                 with span_tool_call(tool_name, ms_id, session=session):
                     tool_result = dispatch(tool_name, tool_args)
             if tool_name in ("read_file", "read_symbol"):
-                tool_result = read_ledger.observe(tool_result, window)
+                tool_result = read_ledger.append(tool_name, tool_result, window)
+            else:
+                batch_results.append(
+                    render_tool_feedback(tool_name, tool_result, hint=tool_result.get("hint"))
+                )
 
             if tool_name == "serve_app":
                 action = str(tool_args.get("action", "start")).lower().strip()
@@ -605,10 +615,6 @@ def run_worker(
             if tool_name == "inspect_ui":
                 total_ui_inspect_calls += 1
                 ui_calls_since_write += 1
-
-            batch_results.append(
-                render_tool_feedback(tool_name, tool_result, hint=tool_result.get("hint"))
-            )
 
             handoff_failure = (
                 tool_name == "inspect_ui"
@@ -903,7 +909,7 @@ def _normalize_milestone_for_worker(milestone: dict) -> dict:
 def _prefetch_context_refs(
     refs: list[dict[str, Any]],
     ledger: ReadLedger,
-    brief: dict,
+    brief: ReadBrief,
     budget_chars: int,
 ) -> tuple[str, int, int]:
     """Read the pointed-at ranges now. Returns (markdown, count, chars)."""
@@ -918,7 +924,7 @@ def _prefetch_context_refs(
             continue
         # Accept the staged range as a whole. A second truncation during
         # rendering could leave only metadata while crediting the entire read.
-        if len(result["content"]) > tool_limit:
+        if getattr(result, "partial", False) or len(result["content"]) > tool_limit:
             continue
         block = render_tool_feedback("read_file", result, limit=sys.maxsize)
         if len(block) > tool_limit:
@@ -928,7 +934,7 @@ def _prefetch_context_refs(
         blocks.append(block)
         used += len(block)
         record_milestone_read(result)
-        ledger.observe(result, [brief])
+        ledger.record_prefetch(result, brief)
     if not blocks:
         return "", 0, 0
     body = "\n".join(blocks)

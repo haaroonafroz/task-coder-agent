@@ -29,6 +29,13 @@ with scripted replies. Provider budget checks and eviction are exercised by
 the small-window tests in `tests/agents/test_read_ledger.py` and
 `tests/test_llm_providers.py`.
 
+With visible line tracking enabled, the retry should suppress the second
+unchanged read. In the edit replay the second read should report 25
+`visible_lines` and 25 `new_lines` in its `tool.result` event. The third read
+should reuse all 50 lines and the read after the edit should return all 50
+again. These counts describe the rendered block at tool execution time.
+A subsequent history cut can restore source before the model call.
+
 The pass condition checks the scripted outcome, tool success and resulting file.
 The edit scenario also checks the updated source reached the worker. Compare shared
 messages and duplicates to see whether a change improved reuse. The prefix metric counts

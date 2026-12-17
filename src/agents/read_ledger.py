@@ -1,81 +1,82 @@
-"""Suppress identical reads only while their source message is still visible.
-
-The caller supplies the retained window including the current batch's feedback
-message. A replacement with equal text or the same position is a new message.
-"""
+"""Reconstruct line visibility only from the retained, rendered messages."""
 
 from __future__ import annotations
 
-import hashlib
-from typing import Any
+from collections.abc import Callable
 
-from src.prompt_history import ToolFeedback
+from src.agents.tool_feedback import render_read_block, render_tool_feedback
+from src.prompt_history import Delivery, ReadBrief, ReadSource, ToolFeedback
 from src.settings import get_settings
-
-Key = tuple[str, int, int]
+from src.tools.file_ops import FileRead
 
 
 class ReadLedger:
-    def __init__(self, *, enabled: bool = True) -> None:
+    def __init__(self, *, enabled: bool = True, scope: object | None = None) -> None:
         self.enabled = enabled
-        self._delivered: dict[Key, tuple[str, dict | None]] = {}
+        self.scope = scope if scope is not None else object()
 
     @classmethod
-    def from_settings(cls) -> "ReadLedger":
-        return cls(enabled=get_settings().runtime.context.read_file_dedupe)
+    def from_settings(cls, *, scope: object | None = None) -> "ReadLedger":
+        return cls(enabled=get_settings().runtime.context.read_file_dedupe, scope=scope)
 
-    def observe(self, result: dict[str, Any], window: list[dict]) -> dict[str, Any]:
-        """Associate a new read with the feedback message receiving this batch."""
-        if not self.enabled or not window or not result.get("success") or result.get("unchanged"):
-            return result
-        if "content" not in result or "workspace_relative_path" not in result:
-            return result
+    def _source(self, result: dict) -> ReadSource | None:
+        if not isinstance(result, FileRead) or not result.version or result.partial:
+            return None
+        # Both path fields are canonicalized at the tool boundary.
+        return self.scope, result["cwd"], result["workspace_relative_path"], result.version
 
-        key = _key(result)
-        digest = hashlib.sha1(str(result["content"]).encode("utf-8")).hexdigest()
-        prior = self._delivered.get(key)
-        feedback = window[-1]
-        read = (key, digest)
-        if prior and prior[0] == digest:
-            # A cut can promote a former repeat into the new visible source.
-            source = next(
-                (m for m in window if m is prior[1] or (isinstance(m, ToolFeedback) and read in m.sources)),
-                None,
+    def record_prefetch(self, result: dict, brief: ReadBrief) -> None:
+        """Only called after the entire rendered block passed both budgets."""
+        source = self._source(result)
+        if source and self.enabled:
+            brief.prefetched.setdefault(source, set()).update(
+                range(result["start_line"], result["end_line"] + 1)
             )
-            if source is not None:
-                if isinstance(feedback, ToolFeedback) and isinstance(source, ToolFeedback):
-                    index = source.sources[read]
-                    if source is not feedback and index < len(source.blocks):
-                        feedback.repeats[len(feedback.blocks)] = (read, source.blocks[index])
-                return _stub(result)
 
-        # Tool messages own their delivery metadata. Avoid retaining discarded
-        # conversations in the ledger. A prefetched brief is pinned by identity.
-        if isinstance(feedback, ToolFeedback):
-            feedback.sources[read] = len(feedback.blocks)
-            self._delivered[key] = (digest, None)
-        else:
-            self._delivered[key] = (digest, feedback)
-        return result
+    def _visible(self, source: ReadSource, window: list[dict]) -> set[int]:
+        lines: set[int] = set()
+        for message in window:
+            if isinstance(message, ReadBrief):
+                lines.update(message.prefetched.get(source, ()))
+            elif isinstance(message, ToolFeedback):
+                for read in message.reads.values():
+                    if read.source == source:
+                        lines.update(read.shown)
+        return lines
 
+    def append(
+        self, tool: str, result: dict, window: list[dict], *,
+        limit: int | None = None, mask: bool = False,
+        render: Callable = render_tool_feedback,
+    ) -> dict:
+        """Append a bounded read block and return diagnostics for this call."""
+        feedback: ToolFeedback = window[-1]
+        ctx = get_settings().runtime.context
+        if not ctx.text_tool_results or not result.get("success") or "content" not in result:
+            # A clipped JSON fragment does not prove which lines survived.
+            feedback.blocks.append(render(tool, result))
+            return result
+        budget = max(1, ctx.tool_result_max_chars)
+        if limit is not None:
+            budget = min(limit, budget)
+        source = self._source(result) if self.enabled else None
+        visible = self._visible(source, window) if source and not result.fresh else set()
+        page = render_read_block(tool, result, visible, limit=budget, mask=mask)
+        index = len(feedback.blocks)
+        feedback.blocks.append(page.text)
+        if source and page.referenced:
+            # Keep a bounded, already masked fallback for CM06 eviction. A
+            # restored page can itself be truncated, so retain its actual lines.
+            full = render_read_block(tool, result, set(), limit=budget, mask=mask)
+            feedback.reads[index] = Delivery(source, page.shown, page.referenced, full.text, full.shown)
+        elif source and page.shown:
+            feedback.reads[index] = Delivery(source, page.shown)
 
-def _key(result: dict[str, Any]) -> Key:
-    start = int(result.get("start_line", 1) or 1)
-    end = int(result.get("end_line", start - 1))
-    return (str(result.get("workspace_relative_path", "")), start, end)
-
-
-def _stub(result: dict[str, Any]) -> dict[str, Any]:
-    path, start, end = _key(result)
-    return {
-        "success": True,
-        "unchanged": True,
-        "workspace_relative_path": path,
-        "start_line": start,
-        "end_line": end,
-        "total_lines": result.get("total_lines", 0),
-        "note": (
-            f"Unchanged: identical to the read_file result for {path} L{start}-{end} "
-            "shown earlier in this conversation. Content not repeated."
-        ),
-    }
+        stats = dict(
+            result, new_lines=len(page.shown), visible_lines=len(page.referenced),
+            next_offset=page.next_offset, truncated=page.next_offset is not None,
+        )
+        if page.referenced and len(page.referenced) == result["end_line"] - result["start_line"] + 1:
+            stats["unchanged"] = True
+            stats.pop("content", None)
+        return stats

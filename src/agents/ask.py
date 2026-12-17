@@ -321,9 +321,14 @@ def run_ask(
                     with span_tool_call(tool_name, "ask", session=telemetry):
                         tool_result = dispatch(tool_name, args)
                     duration_ms = (time.perf_counter() - started) * 1000.0
-                    if tool_name in ("read_file", "read_symbol"):
-                        tool_result = read_ledger.observe(tool_result, window)
 
+            if tool_name in ("read_file", "read_symbol"):
+                tool_result = read_ledger.append(
+                    tool_name, tool_result, window, limit=_MAX_ASK_FEEDBACK_CHARS,
+                    mask=True, render=_ask_feedback_block,
+                )
+            else:
+                outputs.append(_ask_feedback_block(tool_name, tool_result))
             tool_calls += 1
             if emitter:
                 emitter.emit(
@@ -335,7 +340,6 @@ def run_ask(
                     call_index=tool_calls,
                     **event_diagnostics(tool_name, args, tool_result, duration_ms),
                 )
-            outputs.append(_ask_feedback_block(tool_name, tool_result))
             if tool_calls >= _MAX_ASK_TOOL_CALLS:
                 break
 

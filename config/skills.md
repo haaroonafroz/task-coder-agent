@@ -6,6 +6,7 @@
   - `file_path` (string): Workspace-relative path of the file to read (e.g. `src/utils.py`).
   - `offset` (integer, optional): One-based line number to start from.
   - `limit` (integer, optional): Maximum number of lines to return.
+  - `fresh` (boolean, optional): Set to true to resend visible lines. By default, only missing lines are returned with pointers to visible ranges.
 - **Returns:** Header `path L<start>-<end> of <total>`, then the lines. Each call returns at most about 100 lines. If the file continues, the last line says `[truncated - continue with read_file offset=N]`; call again with that `offset`. Or an error message if the file does not exist.
 - **When to use:** Before any write or patch operation; when validating that a file was correctly written; when debugging unexpected behaviour.
 - **Example:**
@@ -219,6 +220,7 @@
 - **Parameters:**
   - `name` (string): Symbol name, or qualified name such as `Class.method`.
   - `file_path` (string, optional): Restrict to this file. Required when the name is defined in more than one file.
+  - `fresh` (boolean, optional): Set to true to resend visible lines. By default, only missing lines are returned with pointers to visible ranges.
 - **Returns:** Same as `read_file`, with the symbol name in the header. If the name is ambiguous, returns `error: ambiguous` with `candidates`.
 - **When to use:** Reading one function instead of a whole large file. Use `file_outline` or `find_symbol` first if you are unsure of the location.
 - **Example:**

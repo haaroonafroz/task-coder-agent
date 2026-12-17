@@ -61,7 +61,7 @@ You must NOT modify files — planning only.
 | Tool | Purpose |
 |------|---------|
 | `search_grep` | Find symbols, strings, URLs — **use this first**. `files_only` lists matching files with counts; `context` (0–3) adds surrounding lines |
-| `read_file` | Read a slice (`offset`, `limit` lines) after grep narrows the target |
+| `read_file` | Read a slice (`offset`, `limit` lines, optional `fresh` to resend visible lines) |
 | `list_directory` | Directory tree |
 | `project_info` | Ecosystem manifests and bounded file list |
 | `git_diff` | Recent uncommitted changes |
@@ -390,7 +390,9 @@ def run_orchestration_explore(
             with span_tool_call(tool_name, "orchestrator_explore", session=session):
                 tool_result = dispatch(tool_name, tool_args)
             if tool_name in ("read_file", "read_symbol"):
-                tool_result = read_ledger.observe(tool_result, window)
+                tool_result = read_ledger.append(tool_name, tool_result, window)
+            else:
+                batch_results.append(render_tool_feedback(tool_name, tool_result))
             tool_call_count += 1
             duration_ms = (time.perf_counter() - started) * 1000.0
 
@@ -404,8 +406,6 @@ def run_orchestration_explore(
                     phase="explore",
                     **event_diagnostics(tool_name, tool_args, tool_result, duration_ms),
                 )
-
-            batch_results.append(render_tool_feedback(tool_name, tool_result))
 
         window[-1].finish(prefix=f"{call_note}\n\n" if call_note else "")
 

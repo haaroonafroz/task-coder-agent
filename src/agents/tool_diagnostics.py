@@ -101,6 +101,9 @@ def event_diagnostics(
             payload[key] = result[key]
 
     if tool_name in {"read_file", "read_symbol"} and result.get("success"):
+        for key in ("new_lines", "visible_lines", "next_offset"):
+            if key in result:
+                payload[key] = result[key]
         # Identify repeated resolved ranges without putting file contents in the log.
         if result.get("content") and result.get("workspace_relative_path"):
             identity = [result["workspace_relative_path"], result.get("start_line"),
