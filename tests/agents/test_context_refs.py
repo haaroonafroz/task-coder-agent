@@ -10,6 +10,7 @@ from src.agents.contracts import ReviewFinding, ReviewReport, hotfix_milestone_f
 from src.agents.utils import sanitize_context_refs, validate_plan_payload
 from src.agents.worker import _prefetch_context_refs, _worker_milestone_brief
 from src.agents.read_ledger import ReadLedger
+from src.prompt_history import ReadBrief, ToolFeedback
 from src.settings import get_settings
 from src.tools import file_ops
 from src.tools.paths import reset_workspace_root, set_workspace_root
@@ -110,7 +111,7 @@ def test_prefetch_reads_ranges_and_marks_visible(ws, monkeypatch) -> None:
     monkeypatch.setattr(context, "text_tool_results", True)
     refs = [{"path": "src/routes.py", "start": 3, "end": 5, "symbol": "", "why": ""}]
     ledger = ReadLedger()
-    brief = {"role": "user", "content": ""}
+    brief = ReadBrief(("workspace", "worker", "M1"))
     markdown, count, chars = _prefetch_context_refs(refs, ledger, brief, budget_chars=4000)
     brief["content"] = markdown
     assert count == 1
@@ -120,13 +121,13 @@ def test_prefetch_reads_ranges_and_marks_visible(ws, monkeypatch) -> None:
     from src.tools import dispatch
 
     read = dispatch("read_file", {"file_path": "src/routes.py", "offset": 3, "limit": 3})
-    again = ledger.observe(read, [brief, {"role": "assistant"}, {"role": "user"}])
+    again = ledger.append("read_file", read, [brief, {"role": "assistant"}, ToolFeedback()])
     assert again.get("unchanged") is True
 
 
 def test_rejected_prefetch_does_not_authorize_rewrite(ws) -> None:
     refs = [{"path": "src/routes.py", "start": 1, "end": 100}]
-    assert _prefetch_context_refs(refs, ReadLedger(), {"role": "user"}, budget_chars=100) == ("", 0, 0)
+    assert _prefetch_context_refs(refs, ReadLedger(), ReadBrief(("workspace", "worker", "M1")), budget_chars=100) == ("", 0, 0)
 
     denied = file_ops.write_file("src/routes.py", "replacement\n")
     assert not denied["success"] and "REWRITE REJECTED" in denied["error"]
@@ -141,7 +142,7 @@ def test_only_accepted_prefetch_authorizes_rewrite(ws) -> None:
         {"path": "src/routes.py", "start": 1, "end": 20},
         {"path": "src/other.py", "start": 1, "end": 30},
     ]
-    markdown, count, _ = _prefetch_context_refs(refs, ReadLedger(), {"role": "user"}, budget_chars=600)
+    markdown, count, _ = _prefetch_context_refs(refs, ReadLedger(), ReadBrief(("workspace", "worker", "M1")), budget_chars=600)
     assert count == 1
     assert "line_3 = 3" in markdown and "other = 42" not in markdown
     assert file_ops.write_file("src/routes.py", "replacement\n")["success"]
@@ -155,7 +156,7 @@ def test_only_accepted_prefetch_authorizes_rewrite(ws) -> None:
 
 def test_prefetch_past_end_of_file_does_not_authorize_rewrite(ws) -> None:
     refs = [{"path": "src/routes.py", "start": 201, "end": 220}]
-    _prefetch_context_refs(refs, ReadLedger(), {"role": "user"}, budget_chars=4000)
+    _prefetch_context_refs(refs, ReadLedger(), ReadBrief(("workspace", "worker", "M1")), budget_chars=4000)
     denied = file_ops.write_file("src/routes.py", "replacement\n")
     assert not denied["success"] and "REWRITE REJECTED" in denied["error"]
 
@@ -168,7 +169,43 @@ def test_prefetch_without_rendered_source_does_not_authorize_rewrite(
     monkeypatch.setattr(context, "text_tool_results", text_results)
     monkeypatch.setattr(context, "tool_result_max_chars", 16)
     refs = [{"path": "src/routes.py", "start": 1, "end": 1}]
-    assert _prefetch_context_refs(refs, ReadLedger(), {"role": "user"}, budget_chars=4000) == ("", 0, 0)
+    assert _prefetch_context_refs(refs, ReadLedger(), ReadBrief(("workspace", "worker", "M1")), budget_chars=4000) == ("", 0, 0)
 
     denied = file_ops.write_file("src/routes.py", "replacement\n")
     assert not denied["success"] and "REWRITE REJECTED" in denied["error"]
+
+
+def test_accepted_prefetch_covers_contained_reads_and_survives_cut(ws):
+    from src.prompt_budget import PromptBudget
+    from src.prompt_history import fit_history
+    from src.agents.utils import begin_tool_exchange
+
+    brief = ReadBrief((str(ws), "worker", "M1"))
+    ledger = ReadLedger(scope=brief.scope)
+    ref = {"path": "src/routes.py", "start": 1, "end": 80}
+    brief["content"], count, _ = _prefetch_context_refs([ref], ledger, brief, 4000)
+    assert count == 1
+    history = [brief]
+    begin_tool_exchange(history, "old")[-1].finish()
+    feedback = begin_tool_exchange(history, "read")[-1]
+    result = file_ops.read_file("src/routes.py", offset=10, limit=20)
+    stats = ledger.append("read_file", result, history)
+    feedback.finish()
+    assert stats["visible_lines"] == 20 and stats["new_lines"] == 0
+
+    def measure(messages):
+        return PromptBudget(1024, "provider", len(messages) * 100, "test", False, 368)
+
+    kept, _ = fit_history(history, measure(history), measure)
+    assert kept[0] is brief and kept[-1] is feedback
+    assert "L10-29" in feedback["content"] and "line_10 =" not in feedback["content"]
+
+
+def test_partial_line_prefetch_does_not_authorize_rewrite(ws, monkeypatch):
+    file = ws / "src/routes.py"
+    file.write_text("x" * 10000 + "\n" + "ok\n" * 100)
+    monkeypatch.setattr(get_settings().runtime.context, "tool_result_max_chars", 1000)
+    brief = ReadBrief((str(ws), "worker", "M1"))
+    ref = {"path": "src/routes.py", "start": 1, "end": 1}
+    assert _prefetch_context_refs([ref], ReadLedger(), brief, 4000) == ("", 0, 0)
+    assert not file_ops.write_file("src/routes.py", "replace")["success"]

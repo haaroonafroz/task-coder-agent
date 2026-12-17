@@ -217,7 +217,12 @@ def test_offline_replays_are_repeatable_and_exercise_real_tools(cs, tmp_path, ca
     assert [m["llm_calls"] for m in (review, retry, edit)] == [12, 4, 6]
     assert all(m["status"] == "passed" and m["cache_share"] is None for m in (review, retry, edit))
     assert [call["prefix"] for call in review["calls"]] == [0, *range(1, 22, 2)]
-    assert retry["calls"][2]["duplicates"] == 1
+    assert retry["calls"][2]["suppressed"] == 1
+    reads = [e["data"] for e in segments["first#3"].events
+             if e["type"] == "tool.result" and e["data"]["tool"] == "read_file"]
+    assert [(r["new_lines"], r["visible_lines"]) for r in reads] == [
+        (50, 0), (25, 25), (0, 50), (50, 0),
+    ]
     assert edit["calls"][2]["suppressed"] == 1
     assert edit["calls"][4]["tracked"] == 1 and edit["calls"][4]["duplicates"] == 0
 

@@ -3,46 +3,62 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from src.prompt_budget import PromptBudget
 
-ReadId = tuple[tuple[str, int, int], str]  # resolved range and content digest
+# Conversation identity, canonical workspace, relative path and whole-file digest.
+ReadSource = tuple[object, str, str, str]
+Coverage = dict[ReadSource, set[int]]
+
+
+class ReadBrief(dict):
+    """Keep accepted prefetches and retry ownership on the pinned message."""
+
+    def __init__(self, owner: tuple[str, str, str]):
+        super().__init__(role="user", content="")
+        self.owner = owner
+        self.scope = object()
+        self.prefetched: Coverage = {}
+
+
+@dataclass(frozen=True)
+class Delivery:
+    source: ReadSource
+    shown: frozenset[int]
+    referenced: frozenset[int] = frozenset()
+    # Ordinary rendering if a cut removes any referenced lines.
+    fallback: str = ""
+    fallback_lines: frozenset[int] = frozenset()
 
 
 class ToolFeedback(dict):
-    """A normal chat message plus local, already-rendered blocks for eviction.
-
-    Only role and content are serialized. A repeat keeps a reference to the
-    original bounded, redacted block, never the raw tool output.
-    """
+    """A chat message with local delivery records indexed by rendered block."""
 
     def __init__(self) -> None:
         super().__init__(role="user", content="")
         self.blocks: list[str] = []
-        self.sources: dict[ReadId, int] = {}
-        self.repeats: dict[int, tuple[ReadId, str]] = {}
+        self.reads: dict[int, Delivery] = {}
         self.prefix = self.suffix = ""
 
     def finish(self, *, prefix: str = "", suffix: str = "") -> None:
         self.prefix, self.suffix = prefix, suffix
         self["content"] = prefix + "\n\n".join(self.blocks) + suffix
 
-    def restore(self, visible: set[ReadId]) -> ToolFeedback:
-        """Promote the first surviving repeat, leaving prior attempts untouched."""
-        visible.update(self.sources)
+    def restore(self, visible: Coverage) -> ToolFeedback:
+        """Replay in block order, without changing history for a failed attempt."""
         result = self
-        for index, (read, block) in self.repeats.items():
-            if read in visible:
-                continue
-            if result is self:
-                result = ToolFeedback()
-                result.blocks = self.blocks.copy()
-                result.sources = self.sources.copy()
-                result.repeats = self.repeats.copy()
-            result.blocks[index] = block
-            result.sources[read] = index
-            del result.repeats[index]
-            visible.add(read)
+        for index, read in self.reads.items():
+            lines = visible.setdefault(read.source, set())
+            if not read.referenced.issubset(lines):
+                if result is self:
+                    result = ToolFeedback()
+                    result.blocks = self.blocks.copy()
+                    result.reads = self.reads.copy()
+                result.blocks[index] = read.fallback
+                read = Delivery(read.source, read.fallback_lines)
+                result.reads[index] = read
+            lines.update(read.shown)
         if result is not self:
             result.finish(prefix=self.prefix, suffix=self.suffix)
         return result
@@ -77,7 +93,9 @@ def fit_history(
     best = None
     for drop in range(step, len(cuts) + step, step):
         start = cuts[min(drop, len(cuts)) - 1]
-        visible: set[ReadId] = set()
+        visible: Coverage = {}
+        if isinstance(messages[0], ReadBrief):
+            visible = {key: lines.copy() for key, lines in messages[0].prefetched.items()}
         retained = [messages[0]]
         for message in messages[start:]:
             if isinstance(message, ToolFeedback):

@@ -13,6 +13,7 @@ fields or an "error" message.
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any, Optional
 
@@ -165,6 +166,16 @@ def _path_info(abs_path: Path) -> dict[str, str]:
 # read_file
 # ---------------------------------------------------------------------------
 
+class FileRead(dict):
+    """Snapshot metadata kept out of model-facing JSON and event payloads."""
+
+    def __init__(self, data: dict, *, version: str, partial: bool = False):
+        super().__init__(data)
+        self.version = version
+        self.partial = partial
+        self.fresh = False
+
+
 def _take_within_budget(candidates: list[str], max_chars: int) -> list[str]:
     """Whole lines from the front of ``candidates`` that fit in ``max_chars``.
 
@@ -194,6 +205,7 @@ def read_file(
     file_path: str,
     offset: int = 1,
     limit: Optional[int] = None,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """
     Read and return the raw string content of a file.
@@ -202,12 +214,15 @@ def read_file(
         file_path: Path relative to workspace/ (e.g. validator/email.py).
         offset: One-based line number to start reading from.
         limit: Maximum number of lines to return.
+        fresh: Show source even when already visible in the conversation.
 
     Returns:
         {"success": True, "content": "<file text>", ...path info...}
         {"success": False, "error": "<message>"}
     """
     result = stage_file_read(file_path, offset, limit)
+    if isinstance(result, FileRead):
+        result.fresh = fresh
     record_milestone_read(result)
     return result
 
@@ -255,7 +270,10 @@ def stage_file_read(
 
         end_line = start + len(selected) - 1 if selected else start - 1
         truncated = bool(selected) and end_line < len(lines)
-        return {
+        # Hash the same snapshot used for the slice, including edits outside it.
+        version = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        partial = bool(selected and selected[0] != candidates[0])
+        return FileRead({
             "success": True,
             "content": "".join(selected),
             "start_line": start,
@@ -264,7 +282,7 @@ def stage_file_read(
             "truncated": truncated,
             "next_offset": end_line + 1 if truncated else None,
             **_path_info(target),
-        }
+        }, version=version, partial=partial)
     except Exception as exc:
         return {"success": False, "error": str(exc)}
 

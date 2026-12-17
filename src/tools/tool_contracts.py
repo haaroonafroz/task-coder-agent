@@ -13,7 +13,7 @@ from typing import Any
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "read_file": {
         "required": {"file_path": str},
-        "optional": {"offset": int, "limit": int},
+        "optional": {"offset": int, "limit": int, "fresh": bool},
     },
     "write_file": {
         "required": {"file_path": str, "content": str},
@@ -88,7 +88,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "read_symbol": {
         "required": {"name": str},
-        "optional": {"file_path": str},
+        "optional": {"file_path": str, "fresh": bool},
     },
     "repo_map": {
         "required": {},

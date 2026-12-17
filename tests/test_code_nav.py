@@ -175,3 +175,24 @@ def test_active_nav_tools_follow_index_availability(repo: Path, monkeypatch) -> 
     sync._count_cache.clear()
     assert code_nav.active_nav_tools() == frozenset()
     assert code_nav.code_nav_tools_md() == ""
+
+
+def test_symbol_shares_rendered_lines_with_file_reads_and_supports_fresh(repo):
+    from src.agents.read_ledger import ReadLedger
+    from src.agents.utils import begin_tool_exchange
+    from src.tools import dispatch
+    from src.tools.tool_contracts import validate_tool_call
+
+    ledger = ReadLedger()
+    history = [{"role": "user", "content": "brief"}]
+    window = begin_tool_exchange(history, "batch")
+    symbol = read_symbol("alpha")
+    ledger.append("read_symbol", symbol, window)
+    args = {"file_path": "pkg/a.py", "offset": 2, "limit": 1}
+    repeat = ledger.append("read_file", dispatch("read_file", args), window)
+    assert repeat["unchanged"] and repeat["visible_lines"] == 1
+    args = {"name": "alpha", "fresh": True}
+    assert validate_tool_call("read_symbol", args) is None
+    forced = ledger.append("read_symbol", dispatch("read_symbol", args), window)
+    assert forced["new_lines"] == 2 and forced["visible_lines"] == 0
+    assert "return x + 1" in window[-1].blocks[-1]

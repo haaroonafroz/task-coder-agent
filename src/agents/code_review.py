@@ -50,7 +50,8 @@ Use only: project_info, probe_dependency, list_directory, search_grep, read_file
 git_diff, view_git_log, run_checks, run_shellscript.
 
 Search before reading large files. Use `search_grep` with `files_only` to find where
-something lives, then `read_file` with `offset`/`limit` on that file. You cannot write, patch, install, commit, or
+something lives, then `read_file` with `offset`/`limit`. Set `fresh` to true to
+resend visible lines. You cannot write, patch, install, commit, or
 start services. run_shellscript uses the read-only `review` profile: dependency
 presence probes (`python -c` with importlib find_spec, `python -m pip show/list`),
 `git status/diff/log`, `rg`, and listing only. Use probe_dependency first instead
@@ -220,8 +221,10 @@ def run_code_review(
                     with span_tool_call(tool_name, phase, session=session):
                         tool_result = dispatch(tool_name, args)
                     duration_ms = (time.perf_counter() - started) * 1000.0
-                    if tool_name in ("read_file", "read_symbol"):
-                        tool_result = read_ledger.observe(tool_result, window)
+            if tool_name in ("read_file", "read_symbol"):
+                tool_result = read_ledger.append(tool_name, tool_result, window)
+            else:
+                outputs.append(render_tool_feedback(tool_name, tool_result))
             tool_calls += 1
             if emitter:
                 emitter.emit(
@@ -233,7 +236,6 @@ def run_code_review(
                     call_index=tool_calls,
                     **event_diagnostics(tool_name, args, tool_result, duration_ms),
                 )
-            outputs.append(render_tool_feedback(tool_name, tool_result))
             if tool_calls >= review_budget:
                 break
 
