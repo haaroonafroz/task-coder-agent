@@ -42,6 +42,7 @@ from src.tools.paths import normalize_workspace_path, get_workspace_root
 from src.events import EventEmitter
 from src.run_control import RunCancelledError, ensure_not_cancelled
 from src.agents.utils import (
+    begin_tool_exchange,
     parse_agent_turn,
     parse_json_from_text,
     sanitize_context_refs,
@@ -163,7 +164,7 @@ def run_worker(
     token_budget = max_tokens or _worker_role().max_tokens
     batch_cap = rt.max_worker_batch_calls
     history_turns = rt.max_worker_history_turns
-    read_ledger = ReadLedger.from_settings(history_turns)
+    read_ledger = ReadLedger.from_settings()
     autorun_max = rt.worker_contract_autorun_max
     same_fail = rt.max_same_tool_failures
     consec_fail = rt.max_consecutive_tool_failures
@@ -203,11 +204,12 @@ def run_worker(
         if memory_constraints.strip():
             print("    [Worker] Injecting memory constraints from prior failures.")
 
+        brief = {"role": "user", "content": ""}
         prefetch_md = ""
         ctx_settings = get_settings().runtime.context
         if ctx_settings.context_refs_prefetch and ms.get("context_refs"):
             prefetch_md, prefetched, prefetched_chars = _prefetch_context_refs(
-                ms["context_refs"], read_ledger, ctx_settings.context_refs_prefetch_max_chars,
+                ms["context_refs"], read_ledger, brief, ctx_settings.context_refs_prefetch_max_chars,
             )
             if emitter:
                 emitter.emit(
@@ -218,7 +220,7 @@ def run_worker(
                     prefetched_chars=prefetched_chars,
                 )
 
-        user_turn = (
+        brief["content"] = (
             f"{_workspace_context_block(target_files, ms.get('context_refs'))}\n"
             f"{_worker_milestone_brief(ms)}\n"
             f"{prefetch_md}"
@@ -240,7 +242,7 @@ def run_worker(
             + "Start now. Emit ONE JSON object (a tool call, a batch of up to "
             f"{batch_cap} calls, complete, request_scope, or blocked)."
         )
-        conversation = [{"role": "user", "content": user_turn}]
+        conversation = [brief]
 
     tool_call_count = 0
     non_json_retries = 0
@@ -459,6 +461,7 @@ def run_worker(
             conversation.append({"role": "user", "content": call_error})
             continue
 
+        window = begin_tool_exchange(conversation, raw, history_turns)
         batch_results: list[str] = []
         wrote_files = False
         discovery_in_batch = False
@@ -568,7 +571,7 @@ def run_worker(
                 with span_tool_call(tool_name, ms_id, session=session):
                     tool_result = dispatch(tool_name, tool_args)
             if tool_name in ("read_file", "read_symbol"):
-                tool_result = read_ledger.observe(tool_args, tool_result, len(conversation))
+                tool_result = read_ledger.observe(tool_result, window)
 
             if tool_name == "serve_app":
                 action = str(tool_args.get("action", "start")).lower().strip()
@@ -688,9 +691,7 @@ def run_worker(
             if ui_nudge:
                 next_msg += f"\n\n{ui_nudge}"
 
-        conversation.append({"role": "assistant", "content": raw})
-        conversation.append({"role": "user", "content": next_msg})
-        read_ledger.commit(len(conversation) - 1)
+        window[-1]["content"] = next_msg
 
         if breaker_reason:
             if emitter:
@@ -907,6 +908,7 @@ def _normalize_milestone_for_worker(milestone: dict) -> dict:
 def _prefetch_context_refs(
     refs: list[dict[str, Any]],
     ledger: ReadLedger,
+    brief: dict,
     budget_chars: int,
 ) -> tuple[str, int, int]:
     """Read the pointed-at ranges now. Returns (markdown, count, chars)."""
@@ -931,7 +933,7 @@ def _prefetch_context_refs(
         blocks.append(block)
         used += len(block)
         record_milestone_read(result)
-        ledger.record_visible(result, 0)
+        ledger.observe(result, [brief])
     if not blocks:
         return "", 0, 0
     body = "\n".join(blocks)

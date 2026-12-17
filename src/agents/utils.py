@@ -237,15 +237,43 @@ def flatten_conversation(conversation: list[dict]) -> str:
 
 
 def trim_conversation(conversation: list[dict], max_turns: int = 12) -> list[dict]:
-    """
-    Trim conversation history to prevent prompt token bloat.
+    """Keep the brief and the longest recent suffix of complete exchanges.
 
-    Always preserves the first message (full milestone brief) and retains
-    the most recent (max_turns - 1) messages so immediate context is intact.
+    Each assistant message and its following user feedback form one unit,
+    including batched results and parse errors. Standalone retry feedback
+    forms its own unit. The newest unit always fits, even if a tiny message
+    limit must grow to two (brief + retry) or three (brief + pair).
     """
-    if len(conversation) <= max_turns:
-        return conversation
-    return [conversation[0]] + conversation[-(max_turns - 1):]
+    if len(conversation) <= max_turns or len(conversation) <= 1:
+        return conversation.copy()
+
+    end = len(conversation)
+    start = end
+    while start > 1:
+        previous = start - 1
+        if (
+            previous > 1
+            and conversation[previous]["role"] == "user"
+            and conversation[previous - 1]["role"] == "assistant"
+        ):
+            previous -= 1
+        if start != end and 1 + end - previous > max_turns:
+            break
+        start = previous
+    return [conversation[0], *conversation[start:]]
+
+
+def begin_tool_exchange(conversation: list[dict], raw: str, max_turns: int) -> list[dict]:
+    """Reserve the actual feedback message before deciding which reads to repeat.
+
+    The caller fills the last message's content after rendering the batch.
+    Trimming preserves the same message objects in the full conversation.
+    """
+    conversation.extend([
+        {"role": "assistant", "content": raw},
+        {"role": "user", "content": ""},
+    ])
+    return trim_conversation(conversation, max_turns)
 
 
 def validate_plan_payload(parsed: dict) -> Optional[str]:
