@@ -8,6 +8,8 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
+from pydantic import ValidationError
+
 from src.settings.schema import (
     MissionsSettings,
     ProviderConfig,
@@ -71,6 +73,31 @@ def _read_json(path: Path) -> dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+class SettingsFileError(ValueError):
+    """A settings file exists but cannot be loaded."""
+
+
+def _read_settings_file(path: Path) -> MissionsSettings:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise SettingsFileError(f"Cannot read {path}: {exc}") from None
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise SettingsFileError(
+            f"Invalid JSON in {path} (line {exc.lineno}, column {exc.colno}): {exc.msg}"
+        ) from None
+    try:
+        return MissionsSettings.model_validate(payload)
+    except ValidationError as exc:
+        issues = "; ".join(
+            f"{'.'.join(map(str, issue['loc'])) or 'document'}: {issue['msg']}"
+            for issue in exc.errors(include_input=False)
+        )
+        raise SettingsFileError(f"Invalid settings in {path}: {issues}") from None
 
 
 def _write_json(path: Path, payload: dict[str, Any], *, mode: int = 0o644) -> None:
@@ -422,9 +449,8 @@ def load_settings(*, persist_migration: bool = True) -> MissionsSettings:
     secrets = dict(_read_json(secrets_path(home)))
     migrated = False
 
-    if path.is_file():
-        payload = _read_json(path)
-        settings = MissionsSettings.model_validate(payload or {})
+    if path.exists():
+        settings = _read_settings_file(path)
     else:
         env_file = home / ".env"
         if not env_file.is_file() and home.resolve() == REPO_ROOT.resolve():

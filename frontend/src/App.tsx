@@ -7,7 +7,7 @@ import {
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import type { ChatMode, DecisionAction, Message, ReviewFixMode } from "./api/types";
+import type { ChatMode, DecisionAction, Message, ReviewFixMode, SettingsResponse } from "./api/types";
 import { api } from "./api/client";
 import {
   useSessions,
@@ -38,17 +38,15 @@ export default function App() {
   });
   const resizingRef = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
+  const [startupSettings, setStartupSettings] = useState<SettingsResponse | null>();
 
   const { sessions, refresh: refreshSessions } = useSessions();
   const { session, setSession } = useSession(activeSid);
 
   useEffect(() => {
     api.getSettings()
-      .then((data) => {
-        setNeedsSetup(data.settings.llm.providers.length === 0);
-      })
-      .catch(() => setNeedsSetup(false));
+      .then(setStartupSettings)
+      .catch(() => setStartupSettings(null));
   }, []);
   const { messages, sending, sendMessage, appendMessage } = useMessages(activeSid);
   const { decision, resolving: resolvingDecision, refresh: refreshDecision, resolve: resolveDecision } =
@@ -225,14 +223,17 @@ export default function App() {
     "--right-panel-width": `${rightPanelWidth}px`,
   } as CSSProperties;
 
-  if (needsSetup === null) {
+  if (startupSettings === undefined) {
     return <div className="wizard-overlay"><div className="wizard-card">Loading…</div></div>;
   }
-  if (needsSetup) {
+  if (startupSettings && !startupSettings.settings.llm.providers.some(
+    (provider) => provider.enabled && provider.id.trim() && provider.base_url.trim()
+  )) {
     return (
       <SetupWizard
-        onComplete={() => {
-          setNeedsSetup(false);
+        data={startupSettings}
+        onComplete={(saved) => {
+          setStartupSettings(saved);
           refreshSessions();
         }}
       />

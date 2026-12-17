@@ -1,13 +1,13 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../api/client";
 import type { ProviderPreset, SettingsResponse } from "../api/types";
 
 interface Props {
+  data: SettingsResponse;
   onComplete: (data: SettingsResponse) => void;
 }
 
-export function SetupWizard({ onComplete }: Props) {
-  const [data, setData] = useState<SettingsResponse | null>(null);
+export function SetupWizard({ data, onComplete }: Props) {
   const [kind, setKind] = useState<"local" | "cloud">("local");
   const [presetId, setPresetId] = useState("local");
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:8001/v1");
@@ -17,11 +17,7 @@ export function SetupWizard({ onComplete }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    api.getSettings().then(setData).catch((e) => setError(String(e)));
-  }, []);
-
-  const presets = data?.presets || [];
+  const presets = data.presets;
   const applyPreset = (id: string, nextKind: "local" | "cloud") => {
     setKind(nextKind);
     setPresetId(id);
@@ -55,7 +51,6 @@ export function SetupWizard({ onComplete }: Props) {
   };
 
   const finish = async () => {
-    if (!data) return;
     setBusy(true);
     setError(null);
     const preset: ProviderPreset | undefined = presets.find((p) => p.id === presetId);
@@ -63,7 +58,7 @@ export function SetupWizard({ onComplete }: Props) {
     const provider = {
       id,
       label: preset?.label || id,
-      base_url: baseUrl,
+      base_url: baseUrl.trim(),
       adapter: preset?.adapter || (kind === "local" ? "llamacpp_qwen" : "openai"),
       model,
       models_by_role: preset?.models_by_role || {},
@@ -73,13 +68,17 @@ export function SetupWizard({ onComplete }: Props) {
       api_key: apiKey,
       api_key_set: Boolean(apiKey),
     };
+    const llm = data.settings.llm;
     try {
       const saved = await api.patchSettings({
         llm: {
-          ...data.settings.llm,
-          providers: [provider],
+          ...llm,
+          providers: [
+            provider,
+            ...llm.providers.filter((existing) => existing.id !== id),
+          ],
           default_provider: "auto",
-          fallback_order: [id],
+          fallback_order: [id, ...llm.fallback_order.filter((existing) => existing !== id)],
         },
       });
       onComplete(saved);
@@ -143,7 +142,7 @@ export function SetupWizard({ onComplete }: Props) {
           </>
         )}
         {error && <div className="settings-error">{error}</div>}
-        <button className="primary" disabled={busy || !baseUrl} onClick={() => void finish()}>
+        <button className="primary" disabled={busy || !baseUrl.trim()} onClick={() => void finish()}>
           {busy ? "Working…" : "Save and continue"}
         </button>
       </div>

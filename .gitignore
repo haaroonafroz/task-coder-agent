@@ -20,6 +20,7 @@ vllm/
 
 # GGUF model files (large binary files, download via scripts/download_models.sh)
 models/*.gguf
+models/UD-Q4_K_M/*
 models/*.bin
 # llama.cpp PR clone
 llama.cpp_pr/

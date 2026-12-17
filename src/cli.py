@@ -9,7 +9,7 @@ from pathlib import Path
 
 from src.sandbox.executor import _bwrap_available
 from src.settings import get_settings, reset_settings, resolve_home, save_settings
-from src.settings.store import ensure_home, migrated_from_env
+from src.settings.store import SettingsFileError, ensure_home, migrated_from_env
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,12 +30,16 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor", help="Print install / config diagnostics")
 
     args = parser.parse_args(argv)
-    if args.cmd == "serve":
-        return _serve(args.host, args.port, args.reload)
-    if args.cmd == "init":
-        return _init(force=args.force)
-    if args.cmd == "doctor":
-        return _doctor()
+    try:
+        if args.cmd == "serve":
+            return _serve(args.host, args.port, args.reload)
+        if args.cmd == "init":
+            return _init(force=args.force)
+        if args.cmd == "doctor":
+            return _doctor()
+    except SettingsFileError as exc:
+        print(f"[missions] {exc}", file=sys.stderr)
+        return 1
     parser.print_help()
     return 1
 
