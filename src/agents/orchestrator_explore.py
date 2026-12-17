@@ -12,7 +12,7 @@ from typing import Any, Optional
 from src.agents.tool_diagnostics import compact_event_args, event_diagnostics
 from src.agents.read_ledger import ReadLedger
 from src.agents.tool_feedback import render_tool_feedback
-from src.agents.utils import begin_tool_exchange, parse_agent_turn, validate_plan_payload, trim_conversation
+from src.agents.utils import begin_tool_exchange, parse_agent_turn, validate_plan_payload
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
 from src.settings import get_settings
@@ -276,17 +276,16 @@ def run_orchestration_explore(
     )
 
     conversation: list[dict[str, Any]] = [{"role": "user", "content": user_turn}]
-    history_turns = 16
     read_ledger = ReadLedger.from_settings()
     tool_call_count = 0
     non_json_retries = 0
 
     while tool_call_count < budget:
-        messages = trim_conversation(conversation, max_turns=history_turns)
         span_model = span_model_name(model, "orchestrator")
         with span_llm_call("orchestrator", "explore", span_model, session=session):
             llm_result = call_llm(
-                messages=messages,
+                messages=conversation,
+                fit_tool_history=True,
                 model=model,
                 max_tokens=get_settings().roles.orchestrator.max_tokens,
                 system_prompt=orchestrator_md,
@@ -351,8 +350,8 @@ def run_orchestration_explore(
             conversation.append({"role": "user", "content": call_error})
             continue
 
-        window = begin_tool_exchange(conversation, raw, history_turns)
-        batch_results: list[str] = []
+        window = begin_tool_exchange(conversation, raw)
+        batch_results = window[-1].blocks
         for call in calls:
             tool_name = str(call.get("tool", "") or "")
             tool_args = normalize_tool_args(tool_name, call.get("args", {}) or {})
@@ -408,10 +407,7 @@ def run_orchestration_explore(
 
             batch_results.append(render_tool_feedback(tool_name, tool_result))
 
-        feedback = "\n\n".join(batch_results)
-        if call_note:
-            feedback = f"{call_note}\n\n{feedback}"
-        window[-1]["content"] = feedback
+        window[-1].finish(prefix=f"{call_note}\n\n" if call_note else "")
 
     raise RuntimeError(
         f"Orchestrator exploration exhausted budget ({budget} tool calls) "

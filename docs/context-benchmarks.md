@@ -23,6 +23,12 @@ An existing directory is never overwritten. The three segments are numbered in t
 | retry | 4 | Worker reads, completes, resumes with a validator rejection and rereads | The second attempt returns the same block again |
 | edit | 6 | Read 1–50, overlap 26–75, repeat, patch line 40, reread, finish | One repeat suppressed. The final read contains the edited value |
 
+With enough prompt capacity, the review replay should now share 15 messages
+on call 9 and 21 on call 12. The offline replay checks append-only behavior
+with scripted replies. Provider budget checks and eviction are exercised by
+the small-window tests in `tests/agents/test_read_ledger.py` and
+`tests/test_llm_providers.py`.
+
 The pass condition checks the scripted outcome, tool success and resulting file.
 The edit scenario also checks the updated source reached the worker. Compare shared
 messages and duplicates to see whether a change improved reuse. The prefix metric counts
