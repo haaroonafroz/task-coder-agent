@@ -259,6 +259,26 @@ on that card, click **Test**. The UI writes `secrets.json` as
 **Settings → Agent**: per-role temperature, max tokens, thinking effort. Those
 are *values*. The client maps them onto whatever wire fields the model accepts.
 
+### Prompt budgets
+
+Each provider attempt uses its own `context_length`, falling back to
+`llm.context_length` when unset. A smaller server limit takes precedence.
+The client checks the running llama.cpp slot size or the selected model's
+`max_model_len` / `context_length` metadata and caches discovery for 60 seconds.
+
+The prompt must fit alongside the requested output (`max_tokens`) and a
+256-token safety margin. For example, an 8,192-token window with 2,048 output
+tokens leaves 5,888 tokens for the prompt. Auto checks each fallback separately.
+If a request cannot fit, shorten the prompt, lower the role's output allowance
+or choose a larger window. The client preserves the supplied messages.
+
+The llama.cpp adapter requests a count with the serving model's chat template
+before generation. When unavailable, the client estimates from the serialized
+messages and tool descriptions using a locally cached matching tokenizer or
+UTF-8 length, plus template overhead. Estimates can be inaccurate for dense
+code or unusual templates. The `prompt_budget` field on `llm.call` records
+the limit, counting method and reservations separately from reported usage.
+
 ### `settings.json` / `secrets.json`
 
 The following `settings.json` can be used as-is or configured according to user prefernces. It contains examples of locally served as well as cloud API LLM providers. The `id` item is also used as is in the `secrets.json` to map the API key (shown later in the example `secrets.json`):

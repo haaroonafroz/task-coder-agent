@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 from openai import OpenAI, APIConnectionError, APIStatusError
 
+from src.prompt_budget import PromptBudget, reset_server_limits, resolve_prompt_budget
 from src.settings import ADAPTER_UNSUPPORTED_PARAMS, get_settings
 from src.settings.schema import RoleSettings
 
@@ -72,6 +73,8 @@ class ResolvedModelConfig:
     api_key: str
     model_name: str
     thinking_level: ThinkingLevel
+    context_length: int
+    context_source: str
     adapter: str = "generic"
     compat: str = "auto"
 
@@ -97,6 +100,7 @@ class LLMResult:
     tokens_prefill_source: Optional[str] = None
     tokens_prompt_source: Optional[str] = None
     tokens_generated_source: Optional[str] = None
+    prompt_budget: Optional[PromptBudget] = None
 
 
 def _field(obj: Any, key: str) -> Any:
@@ -146,6 +150,7 @@ def reset_learned_profiles() -> None:
     """Drop process-local request-profile cache (tests)."""
     with _PROFILE_LOCK:
         _LEARNED_PROFILES.clear()
+    reset_server_limits()
 
 
 def _profile_cache_key(base_url: str, model_name: str) -> tuple[str, str]:
@@ -274,11 +279,18 @@ def resolve_model_config(backend: str, role: AgentRole) -> ResolvedModelConfig:
         compat=compat,
         base_url=provider.base_url,
     )
+    configured = provider.context_length
+    if configured is None:
+        configured = settings.llm.context_length
+    if configured <= 0:
+        raise ValueError(f"{backend}/{model_name} requires a positive context_length")
     return ResolvedModelConfig(
         backend=backend,
         role=role,
         base_url=provider.base_url,
         api_key=provider.api_key or "EMPTY",
+        context_length=configured,
+        context_source="provider" if provider.context_length is not None else "global",
         model_name=model_name,
         thinking_level=_normalize_thinking(role_cfg, adapter, reasoning=profile.reasoning),
         adapter=adapter,
@@ -651,9 +663,6 @@ def _call_single(
         thinking_level = "medium" if enable_thinking_override else "off"
 
     model_used = f"{model_key}/{cfg.model_name}"
-    if stream_context is not None:
-        stream_context.start(model_used=model_used, thinking_level=thinking_level)
-
     client = _build_client(cfg)
 
     chat_messages: list[dict[str, Any]] = []
@@ -688,6 +697,10 @@ def _call_single(
             profile=profile,
             seed=settings.llm.seed,
         )
+        budget = resolve_prompt_budget(client, cfg, kwargs)
+        budget.check(model_used)
+        if stream_context is not None and _attempt == 0:
+            stream_context.start(model_used=model_used, thinking_level=thinking_level)
         try:
             t0 = time.perf_counter()
             stream = client.chat.completions.create(**kwargs)
@@ -806,6 +819,7 @@ def _call_single(
         total_ms=round(total_ms, 2),
         tokens_generated=completion_tokens or 0,
         tokens_prompt=prompt_tokens or 0,
+        prompt_budget=budget,
         tokens_cached=cached,
         tokens_prefill=fresh,
         tokens_cached_source=cached_source,

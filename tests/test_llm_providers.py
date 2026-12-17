@@ -197,7 +197,8 @@ def test_gpt6_luna_uses_completion_tokens_without_sampling(tmp_path, monkeypatch
     client = MagicMock()
     client.chat.completions.create.side_effect = fake_create
     with patch("src.llm_client._build_client", return_value=client):
-        call_llm("hi", model="gpt-6-luna", role="orchestrator", max_tokens=32)
+        result = call_llm("hi", model="gpt-6-luna", role="orchestrator", max_tokens=32)
+    assert result.prompt_budget.output_tokens == 32
     assert captured.get("max_completion_tokens") == 32
     assert "max_tokens" not in captured
     assert "temperature" not in captured
@@ -439,3 +440,179 @@ def test_protocol_fallback_records_only_successful_provider(stream_client, tmp_p
     assert "output_preview" not in metrics and "thinking_preview" not in metrics
     totals = json.loads((tmp_path / "session.json").read_text())["token_usage"]
     assert totals["calls"] == 1 and totals["prompt"] == 21
+
+
+@pytest.mark.parametrize("window", [8192, 32768, 131072])
+def test_provider_window_reserves_output_and_margin(stream_client, window):
+    from src.settings import get_settings
+
+    settings = get_settings()
+    settings.provider("local").context_length = window
+    settings.llm.context_length = 16384
+    stream_client.return_value = []
+    result = call_llm("hello", model="local", max_tokens=1024)
+    budget = result.prompt_budget
+    assert budget.context_length == window
+    assert budget.output_tokens == 1024
+    assert budget.safety_margin > 0
+    assert budget.prompt_limit == window - 1024 - budget.safety_margin
+    assert budget.estimated and budget.count_source == "utf8_estimate"
+    assert stream_client.call_args.kwargs["max_tokens"] == 1024
+
+
+def test_fallback_uses_global_default_independently_of_local(stream_client):
+    from src.settings import get_settings
+
+    settings = get_settings()
+    settings.provider("local").context_length = 131072
+    settings.llm.context_length = 8192
+    stream_client.side_effect = [ConnectionRefusedError(), []]
+    result = call_llm("hello", max_tokens=512)
+    assert result.fallback_used
+    assert result.prompt_budget.context_length == 8192
+    assert result.prompt_budget.context_source == "global"
+    assert result.prompt_budget.output_tokens == 512
+
+
+def test_smaller_fallback_rejects_oversize_prompt_before_generation(stream_client):
+    from src.settings import get_settings
+
+    settings = get_settings()
+    settings.provider("local").context_length = 131072
+    settings.provider("gemini").context_length = 8192
+    stream_client.side_effect = [ConnectionRefusedError(), []]
+    with pytest.raises(RuntimeError, match="gemini/gemini-flash") as exc:
+        call_llm("private " * 5000, max_tokens=1024)
+    message = str(exc.value)
+    assert "8192" in message and "1024" in message and "margin" in message
+    assert "private" not in message
+    assert stream_client.call_count == 1
+
+
+def test_impossible_output_skips_stream_and_can_fall_back(stream_client, tmp_path):
+    from src.settings import get_settings
+
+    settings = get_settings()
+    settings.provider("local").context_length = 8192
+    settings.provider("gemini").context_length = 32768
+    stream_client.return_value = []
+    emitter = EventEmitter(tmp_path / "events.jsonl", "s1")
+    ctx = LLMStreamContext(emitter, "worker")
+    with pytest.raises(RuntimeError, match="local/qwen-local.*max_tokens"):
+        call_llm("brief", model="local", max_tokens=8192, stream_context=ctx)
+    stream_client.assert_not_called()
+    result = call_llm("brief", max_tokens=8192, stream_context=ctx)
+    assert result.fallback_used
+    assert stream_client.call_count == 1
+    events = emitter.history()
+    assert [e["data"]["model_used"] for e in events if e["type"] == "llm.stream.start"] == [
+        "gemini/gemini-flash"
+    ]
+    [metrics] = [e["data"] for e in events if e["type"] == "llm.call"]
+    assert metrics["prompt_budget"]["estimated"] is True
+    assert metrics["prompt_budget"]["context_length"] == 32768
+    assert "brief" not in json.dumps(metrics["prompt_budget"])
+
+
+def test_llamacpp_counts_final_chat_template_and_honors_slot_limit(tmp_path, monkeypatch):
+    import httpx
+    from openai import OpenAI
+
+    _add_providers(monkeypatch, tmp_path)
+    requests = []
+    tokens = 7000
+
+    def serve(request):
+        requests.append(request)
+        if request.url.path == "/props":
+            return httpx.Response(200, json={"default_generation_settings": {"n_ctx": 8192}})
+        if request.url.path == "/v1/chat/completions/input_tokens":
+            return httpx.Response(200, json={"input_tokens": tokens})
+        assert request.url.path == "/v1/chat/completions"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="data: [DONE]\n\n")
+
+    messages = [{"role": "user", "content": "Tool: read_file"}, {"role": "assistant", "content": "{}"},
+                {"role": "user", "content": "source"}]
+    with OpenAI(api_key="test", base_url="http://localhost/v1",
+                http_client=httpx.Client(transport=httpx.MockTransport(serve))) as client:
+        with patch("src.llm_client._build_client", return_value=client):
+            result = call_llm(messages=messages, system_prompt="rules", model="local", max_tokens=512)
+            budget = result.prompt_budget
+            assert budget.context_length == 8192 and budget.context_source == "server"
+            assert budget.prompt_tokens == tokens and not budget.estimated
+            counted, sent = (json.loads(request.content) for request in requests[-2:])
+            assert counted["messages"] == sent["messages"] == [{"role": "system", "content": "rules"}, *messages]
+            assert counted["chat_template_kwargs"] == sent["chat_template_kwargs"]
+            assert counted["model"] == sent["model"] == "qwen-local"
+            tokens = budget.prompt_limit
+            call_llm("fits", model="local", max_tokens=512)
+            tokens += 1
+            with pytest.raises(RuntimeError, match="8192"):
+                call_llm("overflow", model="local", max_tokens=512)
+    assert sum(r.url.path == "/props" for r in requests) == 1
+    assert sum(r.url.path == "/v1/chat/completions" for r in requests) == 2
+
+
+def test_model_metadata_applies_only_to_selected_role_and_cannot_raise_configured_limit(tmp_path, monkeypatch):
+    from src.settings import get_settings
+
+    _add_providers(monkeypatch, tmp_path)
+    provider = get_settings().provider("local")
+    provider.adapter = "generic"
+    provider.models_by_role = {"worker": "small"}
+    provider.context_length = 32768
+    client = MagicMock()
+    monkeypatch.setattr("src.llm_client._build_client", lambda cfg: client)
+    client.with_options.return_value.get.return_value = {"data": [
+        {"id": "other", "max_model_len": 1024},
+        {"id": "small", "max_model_len": 8192},
+        {"id": "qwen-local", "context_length": 131072},
+    ]}
+    client.chat.completions.create.return_value = []
+    assert call_llm("test", model="local", role="worker").prompt_budget.context_length == 8192
+    assert call_llm("test", model="local", role="ask").prompt_budget.context_length == 32768
+
+
+def test_legacy_server_estimates_with_cached_tokenizer_and_preserves_usage(tmp_path, monkeypatch):
+    import httpx
+    from openai import APIStatusError
+
+    _add_providers(monkeypatch, tmp_path)
+    client = MagicMock()
+    probe = client.with_options.return_value
+    probe.get.side_effect = TimeoutError()
+    request = httpx.Request("POST", "http://localhost/v1/chat/completions/input_tokens")
+    probe.post.side_effect = APIStatusError(
+        "unsupported", response=httpx.Response(404, request=request), body=None
+    )
+    client.chat.completions.create.return_value = [_chunk(usage=_usage(120, 8, cached=40))]
+    monkeypatch.setattr("src.llm_client._build_client", lambda cfg: client)
+    tokenizer = MagicMock()
+    tokenizer.encode.return_value.ids = list(range(80))
+    with patch("src.prompt_budget._cached_tokenizer", return_value=tokenizer) as lookup:
+        for _ in range(2):
+            result = call_llm("Tool: read_file", system_prompt="rules", model="local")
+    probe.post.assert_called_once()
+    lookup.assert_called_with("qwen-local")
+    serialized = json.loads(tokenizer.encode.call_args.args[0])
+    assert [m["content"] for m in serialized["messages"]] == ["rules", "Tool: read_file"]
+    assert result.prompt_budget.estimated
+    assert result.prompt_budget.count_source == "tokenizer_estimate"
+    assert result.prompt_budget.prompt_tokens > 80  # Includes template overhead.
+    assert result.tokens_prompt == 120 and result.tokens_prefill == 80
+    assert not result.tokens_estimated
+
+
+def test_utf8_estimate_includes_tool_descriptions_and_message_framing():
+    from src.prompt_budget import _estimate
+
+    kwargs = {"messages": [{"role": "user", "content": "query"}]}
+    with patch("src.prompt_budget._cached_tokenizer", return_value=None):
+        small, source = _estimate("model", kwargs)
+        kwargs["messages"].insert(0, {"role": "system", "content": "rules"})
+        system, _ = _estimate("model", kwargs)
+        kwargs["tools"] = [{"type": "function", "function": {"name": "read_file", "description": "文" * 100}}]
+        tools, _ = _estimate("model", kwargs)
+    assert source == "utf8_estimate"
+    assert system > small > 0
+    assert tools >= system + 100

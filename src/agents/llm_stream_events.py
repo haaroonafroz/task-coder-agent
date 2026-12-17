@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
@@ -84,6 +84,8 @@ class LLMStreamContext:
             "thinking_chars": len(thinking_text),
             "output_chars": len(output_text),
         }
+        if getattr(result, "prompt_budget", None) is not None:
+            shared["prompt_budget"] = asdict(result.prompt_budget)
         if thinking_preview:
             shared["thinking_preview"] = thinking_preview
         if output_preview:
