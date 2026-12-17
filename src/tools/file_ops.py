@@ -183,6 +183,13 @@ def _take_within_budget(candidates: list[str], max_chars: int) -> list[str]:
         selected = [first[:max_chars] + " [line truncated]\n"]
     return selected
 
+
+def record_milestone_read(result: dict[str, Any]) -> None:
+    """Credit a successful read to the current milestone's rewrite guard."""
+    if result.get("success") and result.get("content"):
+        _READ_THIS_MILESTONE.add(result["workspace_relative_path"])
+
+
 def read_file(
     file_path: str,
     offset: int = 1,
@@ -200,6 +207,17 @@ def read_file(
         {"success": True, "content": "<file text>", ...path info...}
         {"success": False, "error": "<message>"}
     """
+    result = stage_file_read(file_path, offset, limit)
+    record_milestone_read(result)
+    return result
+
+
+def stage_file_read(
+    file_path: str,
+    offset: int = 1,
+    limit: Optional[int] = None,
+) -> dict[str, Any]:
+    """Read a range without granting rewrite permission until its caller accepts it."""
     try:
         target = resolve_workspace_path(file_path)
     except ValueError as exc:
@@ -221,7 +239,6 @@ def read_file(
 
     try:
         content = target.read_text(encoding="utf-8")
-        _READ_THIS_MILESTONE.add(_path_info(target)["workspace_relative_path"])
         lines = content.splitlines(keepends=True)
         start = max(1, int(offset))
         begin = start - 1
