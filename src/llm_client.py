@@ -12,6 +12,7 @@ settings. Vendor quirks live in adapters:
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
@@ -79,7 +80,7 @@ class ResolvedModelConfig:
 class LLMResult:
     text: str
     model_used: str
-    prefill_ms: float
+    prefill_ms: float  # Legacy client timer. Use server_prompt_ms for server processing.
     decode_ms: float
     total_ms: float
     tokens_generated: int
@@ -88,6 +89,52 @@ class LLMResult:
     thinking_level: Optional[str] = None
     thinking_text: str = ""
     tokens_estimated: bool = False
+    ttft_ms: Optional[float] = None
+    server_prompt_ms: Optional[float] = None
+    tokens_cached: Optional[int] = None
+    tokens_prefill: Optional[int] = None
+    tokens_cached_source: Optional[str] = None
+    tokens_prefill_source: Optional[str] = None
+    tokens_prompt_source: Optional[str] = None
+    tokens_generated_source: Optional[str] = None
+
+
+def _field(obj: Any, key: str) -> Any:
+    """SDK usage objects have attributes, while provider extras can be dicts."""
+    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+
+def _count(obj: Any, key: str, previous: Optional[int]) -> Optional[int]:
+    value = _field(obj, key)
+    return value if type(value) is int and value >= 0 else previous
+
+
+@dataclass
+class _StreamUsage:
+    """Last reported values for a single provider attempt, including usage-only chunks."""
+
+    prompt: Optional[int] = None
+    generated: Optional[int] = None
+    usage_cached: Optional[int] = None
+    cache_n: Optional[int] = None
+    prompt_n: Optional[int] = None
+    prompt_ms: Optional[float] = None
+
+    def observe(self, chunk: Any) -> None:
+        usage = getattr(chunk, "usage", None)
+        if usage is not None:
+            self.prompt = _count(usage, "prompt_tokens", self.prompt)
+            self.generated = _count(usage, "completion_tokens", self.generated)
+            details = _field(usage, "prompt_tokens_details")
+            self.usage_cached = _count(details, "cached_tokens", self.usage_cached)
+
+        timings = getattr(chunk, "timings", None)
+        if timings is not None:
+            self.cache_n = _count(timings, "cache_n", self.cache_n)
+            self.prompt_n = _count(timings, "prompt_n", self.prompt_n)
+            ms = _field(timings, "prompt_ms")
+            if type(ms) in (int, float) and ms >= 0 and math.isfinite(ms):
+                self.prompt_ms = float(ms)
 
 
 _PROFILE_LOCK = threading.Lock()
@@ -668,8 +715,7 @@ def _call_single(
     thinking_chunks: list[str] = []
     pending_thinking = ""
     pending_content = ""
-    prompt_tokens = 0
-    completion_tokens = 0
+    usage = _StreamUsage()
     delta_flush = 48
 
     def _flush(channel: str, pending: str) -> str:
@@ -678,10 +724,8 @@ def _call_single(
         return ""
 
     for chunk in stream:
-        if not chunk.choices:
-            if chunk.usage is not None:
-                prompt_tokens = chunk.usage.prompt_tokens or 0
-                completion_tokens = chunk.usage.completion_tokens or 0
+        usage.observe(chunk)
+        if not getattr(chunk, "choices", None):
             continue
 
         delta = chunk.choices[0].delta
@@ -703,19 +747,12 @@ def _call_single(
             if len(pending_content) >= delta_flush:
                 pending_content = _flush("content", pending_content)
 
-        if chunk.usage is not None:
-            prompt_tokens = chunk.usage.prompt_tokens or 0
-            completion_tokens = chunk.usage.completion_tokens or 0
-
     pending_thinking = _flush("thinking", pending_thinking)
     pending_content = _flush("content", pending_content)
 
     t2 = time.perf_counter()
-    if t_first is None:
-        t_first = t2
-
-    prefill_ms = (t_first - t0) * 1000.0
-    decode_ms = (t2 - t_first) * 1000.0
+    ttft_ms = round((t_first - t0) * 1000.0, 2) if t_first is not None else None
+    decode_ms = (t2 - t_first) * 1000.0 if t_first is not None else 0.0
     total_ms = (t2 - t0) * 1000.0
 
     if fallback_used:
@@ -726,30 +763,59 @@ def _call_single(
 
     thinking_text = "".join(thinking_chunks)
     text = "".join(content_chunks)
-    tokens_estimated = False
-    if prompt_tokens <= 0:
+
+    # Prefer server counters. Derive only from reported counts, before estimating
+    # missing totals for legacy session accounting.
+    cached = usage.cache_n
+    cached_source = "timings.cache_n" if cached is not None else None
+    if cached is None and usage.usage_cached is not None:
+        cached = usage.usage_cached
+        cached_source = "usage.prompt_tokens_details.cached_tokens"
+    fresh = usage.prompt_n
+    fresh_source = "timings.prompt_n" if fresh is not None else None
+    prompt_tokens = usage.prompt
+    prompt_source = "usage.prompt_tokens" if prompt_tokens is not None else None
+    if cached is not None:
+        if fresh is None and prompt_tokens is not None and prompt_tokens >= cached:
+            fresh = prompt_tokens - cached
+            fresh_source = "prompt_minus_cached"
+        elif prompt_tokens is None and fresh is not None:
+            prompt_tokens = cached + fresh
+            prompt_source = "cache_plus_prefill"
+
+    completion_tokens = usage.generated
+    completion_source = "usage.completion_tokens" if completion_tokens is not None else None
+    if prompt_tokens is None:
         blob = "".join(str(message.get("content") or "") for message in chat_messages)
         if blob:
             prompt_tokens = max(1, len(blob) // 4)
-            tokens_estimated = True
-    if completion_tokens <= 0:
+            prompt_source = "estimated"
+    if completion_tokens is None:
         generated_blob = text + thinking_text
         if generated_blob:
             completion_tokens = max(1, len(generated_blob) // 4)
-            tokens_estimated = True
+            completion_source = "estimated"
 
     result = LLMResult(
         text=text,
         model_used=model_used,
-        prefill_ms=round(prefill_ms, 2),
+        prefill_ms=ttft_ms if ttft_ms is not None else round(total_ms, 2),
+        ttft_ms=ttft_ms,
+        server_prompt_ms=usage.prompt_ms,
         decode_ms=round(decode_ms, 2),
         total_ms=round(total_ms, 2),
-        tokens_generated=completion_tokens,
-        tokens_prompt=prompt_tokens,
+        tokens_generated=completion_tokens or 0,
+        tokens_prompt=prompt_tokens or 0,
+        tokens_cached=cached,
+        tokens_prefill=fresh,
+        tokens_cached_source=cached_source,
+        tokens_prefill_source=fresh_source,
+        tokens_prompt_source=prompt_source,
+        tokens_generated_source=completion_source,
         fallback_used=fallback_used,
         thinking_level=thinking_level,
         thinking_text=thinking_text,
-        tokens_estimated=tokens_estimated,
+        tokens_estimated="estimated" in (prompt_source, completion_source),
     )
 
     if stream_context is not None:
