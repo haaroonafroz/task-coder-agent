@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -182,8 +183,16 @@ def test_trim_handles_standalone_retry_invalid_json_and_batched_feedback() -> No
 
 def test_reviewer_resends_evicted_read_once_in_batch(monkeypatch, tmp_path) -> None:
     from src.agents import code_review
+    from src.settings import ProviderConfig
 
-    runtime = code_review.get_settings().runtime
+    settings = code_review.get_settings()
+    runtime = settings.runtime
+    provider = ProviderConfig(
+        id="local", base_url="http://test/v1", adapter="llamacpp_qwen",
+        model="small", context_length=8192,
+    )
+    monkeypatch.setattr(settings.llm, "providers", [provider])
+    monkeypatch.setattr(settings.roles.reviewer, "max_tokens", 1536)
     monkeypatch.setattr(runtime, "max_review_tool_calls", 12)
     monkeypatch.setattr(runtime.context, "read_file_dedupe", True)
     monkeypatch.setattr(runtime.context, "text_tool_results", True)
@@ -193,13 +202,22 @@ def test_reviewer_resends_evicted_read_once_in_batch(monkeypatch, tmp_path) -> N
         json.dumps(read),
         *([diff] * 6),
         json.dumps({"calls": [read, read]}),
+        json.dumps(read),
         '{"action":"review","report":{"verdict":"clean","summary":"OK","scope":"a.py","findings":[]}}',
     ])
     prompts = []
 
-    def fake_llm(**kwargs):
-        prompts.append(kwargs["messages"])
-        return SimpleNamespace(text=next(replies))
+    # Exercise the actual CM05 budget check with 400 tokens per wire message.
+    client = MagicMock()
+    probe = client.with_options.return_value
+    probe.post.side_effect = lambda path, **kw: {"input_tokens": 400 * len(kw["body"]["messages"])}
+
+    def stream(**kwargs):
+        assert len(kwargs["messages"]) * 400 <= 6400
+        prompts.append(kwargs["messages"][1:])  # Exclude the system message.
+        return [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=next(replies)))])]
+
+    client.chat.completions.create.side_effect = stream
 
     def dispatch(name, args):
         if name == "read_file":
@@ -207,13 +225,72 @@ def test_reviewer_resends_evicted_read_once_in_batch(monkeypatch, tmp_path) -> N
         return {"success": True, "diff": ""}
 
     monkeypatch.setattr(code_review, "build_workspace_orientation", lambda *args: "tree")
-    monkeypatch.setattr(code_review, "call_llm", fake_llm)
+    monkeypatch.setattr("src.llm_client._build_client", lambda cfg: client)
     monkeypatch.setattr(code_review, "dispatch", dispatch)
     code_review.run_code_review(user_request="Review a.py", workspace_root=tmp_path, model="auto")
 
-    before, after = prompts[-2:]
-    assert len(before) == len(after) == 15
+    before, after, appended = prompts[-3:]
+    assert len(before) == 15 and len(after) == 13
+    assert after[0] == before[0] and "Review a.py" in after[0]["content"]
+    assert appended[:-2] == after
+    assert "Content not repeated" in appended[-1]["content"]
     assert "unique_source = 42" in before[2]["content"]
     assert after[1] == {"role": "assistant", "content": diff}
     assert after[-1]["content"].count("unique_source = 42") == 1
     assert after[-1]["content"].count("Content not repeated") == 1
+
+
+def test_cut_recounts_restored_blocks_and_preserves_retry_and_final_instruction():
+    from src.prompt_budget import PromptBudget
+    from src.prompt_history import fit_history
+
+    ledger = ReadLedger()
+    history = [{"role": "user", "content": "brief"}]
+    read = _read("a.py", 1, 1, "raw source")
+    for i in range(4):
+        if i == 3:
+            history.append({"role": "user", "content": "validator instructions"})
+        feedback = begin_tool_exchange(history, str(i))[-1]
+        if i != 1:
+            result = ledger.observe(read, history)
+            feedback.blocks.append("stub" if result.get("unchanged") else "redacted source")
+        else:
+            feedback.blocks.append("other")
+        feedback.finish(prefix="note: ", suffix=" (continue)")
+    history.append({"role": "user", "content": "answer now"})
+    candidates = []
+
+    def measure(messages):
+        candidates.append(messages)
+        return PromptBudget(1024, "provider", len(messages) * 100, "test", False, 256)
+
+    original = json.dumps(history)
+    kept, budget = fit_history(history, measure(history), measure)
+    assert budget.prompt_tokens <= budget.prompt_limit
+    assert len(candidates) <= 5
+    assert all("redacted source" in json.dumps(candidate) for candidate in candidates)
+    assert [m["content"] for m in kept] == [
+        "brief", "validator instructions", "3", "note: redacted source (continue)", "answer now",
+    ]
+    assert json.dumps(history) == original
+    assert "raw source" not in json.dumps(kept)
+
+
+def test_uneven_exchanges_leave_space_after_one_persistent_cut():
+    from src.prompt_budget import PromptBudget
+    from src.prompt_history import fit_history
+
+    def measure(messages):
+        size = sum(len(m["content"]) for m in messages)
+        return PromptBudget(1512, "provider", size, "test", False, 256)
+
+    history = [{"role": "user", "content": "brief"}]
+    for size in [4, 4, 100, 100, 200, 200, 200, 182]:
+        history.extend([{"role": "assistant", "content": "?"}, {"role": "user", "content": "x" * size}])
+    initial = measure(history)
+    assert initial.prompt_tokens > initial.prompt_limit
+    kept, budget = fit_history(history, initial, measure)
+    assert kept == [history[0], *history[9:]]
+    assert budget.prompt_limit - budget.prompt_tokens >= 100
+    extended = kept + _exchange("again")
+    assert fit_history(extended, measure(extended), measure)[0] is extended

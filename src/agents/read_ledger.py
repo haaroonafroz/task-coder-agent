@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from src.prompt_history import ToolFeedback
 from src.settings import get_settings
 
 Key = tuple[str, int, int]
@@ -17,7 +18,7 @@ Key = tuple[str, int, int]
 class ReadLedger:
     def __init__(self, *, enabled: bool = True) -> None:
         self.enabled = enabled
-        self._delivered: dict[Key, tuple[str, dict]] = {}
+        self._delivered: dict[Key, tuple[str, dict | None]] = {}
 
     @classmethod
     def from_settings(cls) -> "ReadLedger":
@@ -33,10 +34,28 @@ class ReadLedger:
         key = _key(result)
         digest = hashlib.sha1(str(result["content"]).encode("utf-8")).hexdigest()
         prior = self._delivered.get(key)
-        if prior and prior[0] == digest and any(message is prior[1] for message in window):
-            return _stub(result)
+        feedback = window[-1]
+        read = (key, digest)
+        if prior and prior[0] == digest:
+            # A cut can promote a former repeat into the new visible source.
+            source = next(
+                (m for m in window if m is prior[1] or (isinstance(m, ToolFeedback) and read in m.sources)),
+                None,
+            )
+            if source is not None:
+                if isinstance(feedback, ToolFeedback) and isinstance(source, ToolFeedback):
+                    index = source.sources[read]
+                    if source is not feedback and index < len(source.blocks):
+                        feedback.repeats[len(feedback.blocks)] = (read, source.blocks[index])
+                return _stub(result)
 
-        self._delivered[key] = (digest, window[-1])
+        # Tool messages own their delivery metadata. Avoid retaining discarded
+        # conversations in the ledger. A prefetched brief is pinned by identity.
+        if isinstance(feedback, ToolFeedback):
+            feedback.sources[read] = len(feedback.blocks)
+            self._delivered[key] = (digest, None)
+        else:
+            self._delivered[key] = (digest, feedback)
         return result
 
 

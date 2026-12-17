@@ -46,7 +46,6 @@ from src.agents.utils import (
     parse_agent_turn,
     parse_json_from_text,
     sanitize_context_refs,
-    trim_conversation,
     target_files_exist,
     _looks_like_tool_call_attempt,
 )
@@ -163,7 +162,6 @@ def run_worker(
     tool_budget = max_tool_calls or rt.max_worker_tool_calls
     token_budget = max_tokens or _worker_role().max_tokens
     batch_cap = rt.max_worker_batch_calls
-    history_turns = rt.max_worker_history_turns
     read_ledger = ReadLedger.from_settings()
     autorun_max = rt.worker_contract_autorun_max
     same_fail = rt.max_same_tool_failures
@@ -284,14 +282,11 @@ def run_worker(
                 "tool_calls": tool_call_count,
             })
 
-        # Safety valve only — the common path never trims, keeping the
-        # rendered prompt append-only (prefix-cache friendly).
-        messages = trim_conversation(conversation, max_turns=history_turns)
-
         span_model = span_model_name(model, agent_role)
         with span_llm_call(agent_role, ms_id, span_model, session=session):
             llm_result = call_llm(
-                messages=messages,
+                messages=conversation,
+                fit_tool_history=True,
                 model=model,
                 max_tokens=token_budget,
                 system_prompt=profile_prompt,
@@ -461,8 +456,8 @@ def run_worker(
             conversation.append({"role": "user", "content": call_error})
             continue
 
-        window = begin_tool_exchange(conversation, raw, history_turns)
-        batch_results: list[str] = []
+        window = begin_tool_exchange(conversation, raw)
+        batch_results = window[-1].blocks
         wrote_files = False
         discovery_in_batch = False
         for call in calls:
@@ -656,7 +651,7 @@ def run_worker(
             if breaker_reason or tool_call_count >= tool_budget:
                 break
 
-        next_msg = "\n\n".join(batch_results) if batch_results else "(no tool calls executed)"
+        next_msg = "" if batch_results else "(no tool calls executed)"
         if call_note:
             next_msg += f"\n\n{call_note}"
         if breaker_reason:
@@ -691,7 +686,7 @@ def run_worker(
             if ui_nudge:
                 next_msg += f"\n\n{ui_nudge}"
 
-        window[-1]["content"] = next_msg
+        window[-1].finish(suffix=next_msg)
 
         if breaker_reason:
             if emitter:
@@ -864,7 +859,7 @@ def _retry_entry_message(
     """Build the user turn that resumes the worker's thread after a FAIL."""
     parts = [
         "## RETRY — the Validator rejected your previous attempt.",
-        "Your full conversation above shows everything you already did. "
+        "Use the retained conversation above to continue your work. "
         "Do NOT redo completed work; apply a MINIMAL fix with patch_file.",
     ]
     if error_feedback:

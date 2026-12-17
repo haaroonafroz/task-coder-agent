@@ -616,3 +616,64 @@ def test_utf8_estimate_includes_tool_descriptions_and_message_framing():
     assert source == "utf8_estimate"
     assert system > small > 0
     assert tools >= system + 100
+
+
+def test_failed_small_provider_does_not_trim_larger_fallback(stream_client):
+    from src.settings import get_settings
+
+    settings = get_settings()
+    settings.provider("local").context_length = 8192
+    settings.provider("gemini").context_length = 32768
+    messages = [{"role": "user", "content": "brief"}]
+    for i in range(8):
+        messages.extend([
+            {"role": "assistant", "content": f"tool {i}"},
+            {"role": "user", "content": str(i) * 2600},
+        ])
+    original = messages.copy()
+    stream_client.side_effect = [ConnectionRefusedError(), []]
+    result = call_llm(messages=messages, max_tokens=1024, fit_tool_history=True, system_prompt="rules")
+    small, large = (call.kwargs["messages"] for call in stream_client.call_args_list)
+    assert result.fallback_used
+    assert small[:2] == large[:2] == [{"role": "system", "content": "rules"}, original[0]]
+    assert len(small) < len(large) and small[-2:] == original[-2:]
+    assert messages == large[1:] == original
+
+
+def test_minimum_exchange_cannot_be_silently_discarded(stream_client):
+    from src.settings import get_settings
+
+    get_settings().provider("local").context_length = 8192
+    messages = [
+        {"role": "user", "content": "brief"},
+        {"role": "assistant", "content": "old"},
+        {"role": "user", "content": "result"},
+        {"role": "assistant", "content": "latest"},
+        {"role": "user", "content": "x" * 30000},
+    ]
+    original = messages.copy()
+    with pytest.raises(RuntimeError, match="context window exceeded"):
+        call_llm(messages=messages, model="local", fit_tool_history=True)
+    stream_client.assert_not_called()
+    assert messages == original
+
+
+@pytest.mark.parametrize("role", ["worker", "hotfix"])
+def test_worker_preserves_long_retry_history_despite_legacy_message_limit(stream_client, monkeypatch, role):
+    from src.agents import worker
+    from src.settings import get_settings
+
+    monkeypatch.setattr(get_settings().runtime, "max_worker_history_turns", 2)
+    history = [{"role": "user", "content": "pinned brief"}]
+    for i in range(25):
+        history.extend([{"role": "assistant", "content": str(i)}, {"role": "user", "content": "result"}])
+    stream_client.return_value = [_chunk({"content": '{"status":"blocked","reason":"stop"}'})]
+    worker.run_worker(
+        milestone={"id": "T1", "target_files": []}, plan={}, curated_tools_md="",
+        error_feedback="retry detail", retry_count=1, model="local", memory=None,
+        prior_conversation=history, agent_role=role, max_tool_calls=1, max_tokens=1024,
+    )
+    sent = stream_client.call_args.kwargs["messages"]
+    assert sent[1:-1] == history
+    assert "retry detail" in sent[-1]["content"]
+    assert stream_client.call_count == 1

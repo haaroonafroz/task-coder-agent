@@ -270,7 +270,16 @@ The prompt must fit alongside the requested output (`max_tokens`) and a
 256-token safety margin. For example, an 8,192-token window with 2,048 output
 tokens leaves 5,888 tokens for the prompt. Auto checks each fallback separately.
 If a request cannot fit, shorten the prompt, lower the role's output allowance
-or choose a larger window. The client preserves the supplied messages.
+or choose a larger window.
+
+Ask, review, exploration, worker and hotfix append complete exchanges while
+the prompt fits. On overflow they drop older exchanges in groups, keeping
+the initial brief, latest exchange and trailing instructions. They aim to
+leave 10% of the input budget free after a cut. If an earlier source block
+is dropped, its first retained repeat gets the rendered source back before
+the prompt is counted again. History changes only after a successful call.
+The legacy `max_worker_history_turns` setting no longer caps live conversations.
+Tool-call and retry limits still apply.
 
 The llama.cpp adapter requests a count with the serving model's chat template
 before generation. When unavailable, the client estimates from the serialized
@@ -408,7 +417,6 @@ The following `settings.json` can be used as-is or configured according to user 
   },
   "runtime": {
     "max_worker_batch_calls": 3,
-    "max_worker_history_turns": 40,
     "max_worker_tool_calls": 100,
     "worker_contract_autorun_max": 8,
     "worker_autorun_stdout_chars": 600,

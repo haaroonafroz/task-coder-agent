@@ -216,8 +216,7 @@ def test_offline_replays_are_repeatable_and_exercise_real_tools(cs, tmp_path, ca
     review, retry, edit = [cs.segment_metrics(segments[f"first#{i}"].events) for i in (1, 2, 3)]
     assert [m["llm_calls"] for m in (review, retry, edit)] == [12, 4, 6]
     assert all(m["status"] == "passed" and m["cache_share"] is None for m in (review, retry, edit))
-    assert review["calls"][7]["prefix"] == 13
-    assert review["calls"][8]["prefix"] == 1  # Current 16-message window, before CM-06.
+    assert [call["prefix"] for call in review["calls"]] == [0, *range(1, 22, 2)]
     assert retry["calls"][2]["duplicates"] == 1
     assert edit["calls"][2]["suppressed"] == 1
     assert edit["calls"][4]["tracked"] == 1 and edit["calls"][4]["duplicates"] == 0

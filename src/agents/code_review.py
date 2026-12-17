@@ -14,7 +14,7 @@ from src.agents.orchestrator_explore import build_workspace_orientation
 from src.agents.tool_diagnostics import compact_event_args, event_diagnostics
 from src.agents.read_ledger import ReadLedger
 from src.agents.tool_feedback import render_tool_feedback
-from src.agents.utils import begin_tool_exchange, parse_agent_turn, trim_conversation
+from src.agents.utils import begin_tool_exchange, parse_agent_turn
 from src.tools.code_nav import active_nav_tools, code_nav_tools_md
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
@@ -109,7 +109,6 @@ def run_code_review(
         '{"action":"review","report":{...}}.'
     )
     conversation: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
-    history_turns = 16
     read_ledger = ReadLedger.from_settings()
     tool_calls = 0
     invalid_json = 0
@@ -122,7 +121,8 @@ def run_code_review(
         span_model = span_model_name(model, "reviewer")
         with span_llm_call("reviewer", phase, span_model, session=session):
             result = call_llm(
-                messages=trim_conversation(conversation, max_turns=history_turns),
+                messages=conversation,
+                fit_tool_history=True,
                 model=model,
                 max_tokens=review_tokens,
                 system_prompt=_CODE_REVIEW_MD,
@@ -183,8 +183,8 @@ def run_code_review(
             ])
             continue
 
-        window = begin_tool_exchange(conversation, raw, history_turns)
-        outputs: list[str] = []
+        window = begin_tool_exchange(conversation, raw)
+        outputs = window[-1].blocks
         for call in calls:
             tool_name = str(call.get("tool", "") or "")
             args = normalize_tool_args(tool_name, call.get("args", {}) or {})
@@ -237,10 +237,10 @@ def run_code_review(
             if tool_calls >= review_budget:
                 break
 
-        feedback = "\n\n".join(outputs)
-        if note:
-            feedback = f"{note}\n\n{feedback}"
-        window[-1]["content"] = f"{feedback}\n\nContinue reviewing or emit the final review report."
+        window[-1].finish(
+            prefix=f"{note}\n\n" if note else "",
+            suffix="\n\nContinue reviewing or emit the final review report.",
+        )
 
     raise RuntimeError(
         f"Code Review exhausted {review_budget} read-only tool calls "

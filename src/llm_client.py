@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 from openai import OpenAI, APIConnectionError, APIStatusError
 
 from src.prompt_budget import PromptBudget, reset_server_limits, resolve_prompt_budget
+from src.prompt_history import fit_history
 from src.settings import ADAPTER_UNSUPPORTED_PARAMS, get_settings
 from src.settings.schema import RoleSettings
 
@@ -590,12 +591,14 @@ def call_llm(
     enable_thinking: Optional[bool] = None,
     messages: Optional[list[dict[str, Any]]] = None,
     stream_context: Any = None,
+    fit_tool_history: bool = False,
 ) -> LLMResult:
     """
     Send a prompt to the selected LLM and return the result with precise timing.
 
     ``model`` is ``auto`` or a configured provider id. ``auto`` walks
-    ``settings.llm.fallback_order``.
+    ``settings.llm.fallback_order``. With ``fit_tool_history``, a successful
+    call updates the caller's conversation in place to the history sent.
     """
     candidates = _candidate_ids(model)
     last_exc: Optional[Exception] = None
@@ -613,6 +616,7 @@ def call_llm(
                 enable_thinking_override=enable_thinking,
                 messages=messages,
                 stream_context=stream_context,
+                fit_tool_history=fit_tool_history,
             )
         except (APIConnectionError, ConnectionRefusedError, OSError) as exc:
             print(f"[LLMClient] {model_key} unreachable: {exc}. Trying next.")
@@ -652,6 +656,7 @@ def _call_single(
     enable_thinking_override: Optional[bool],
     messages: Optional[list[dict[str, Any]]] = None,
     stream_context: Any = None,
+    fit_tool_history: bool = False,
 ) -> LLMResult:
     """Execute a single streaming call to the given provider."""
     cfg = resolve_model_config(model_key, role)
@@ -665,18 +670,13 @@ def _call_single(
     model_used = f"{model_key}/{cfg.model_name}"
     client = _build_client(cfg)
 
-    chat_messages: list[dict[str, Any]] = []
-    if system_prompt:
-        chat_messages.append({"role": "system", "content": system_prompt})
+    def serialize(history: list[dict]) -> list[dict]:
+        wire = [{"role": "system", "content": system_prompt}] if system_prompt else []
+        wire.extend({"role": m["role"], "content": m.get("content", "")} for m in history)
+        return wire
 
-    if messages is not None:
-        chat_messages.extend(
-            {"role": m["role"], "content": m.get("content", "")}
-            for m in messages
-        )
-    else:
-        chat_messages.append({"role": "user", "content": prompt or ""})
-
+    original = messages if messages is not None else [{"role": "user", "content": prompt or ""}]
+    chat_messages = serialize(original)
     profile = resolve_request_profile(
         adapter=cfg.adapter,
         model_name=cfg.model_name,
@@ -698,6 +698,13 @@ def _call_single(
             seed=settings.llm.seed,
         )
         budget = resolve_prompt_budget(client, cfg, kwargs)
+        retained = original
+        if fit_tool_history and 0 < budget.prompt_limit < budget.prompt_tokens:
+            def measure(candidate: list[dict]) -> PromptBudget:
+                return resolve_prompt_budget(client, cfg, dict(kwargs, messages=serialize(candidate)))
+
+            retained, budget = fit_history(original, budget, measure)
+            kwargs["messages"] = serialize(retained)
         budget.check(model_used)
         if stream_context is not None and _attempt == 0:
             stream_context.start(model_used=model_used, thinking_level=thinking_level)
@@ -799,7 +806,7 @@ def _call_single(
     completion_tokens = usage.generated
     completion_source = "usage.completion_tokens" if completion_tokens is not None else None
     if prompt_tokens is None:
-        blob = "".join(str(message.get("content") or "") for message in chat_messages)
+        blob = "".join(str(message.get("content") or "") for message in kwargs["messages"])
         if blob:
             prompt_tokens = max(1, len(blob) // 4)
             prompt_source = "estimated"
@@ -839,4 +846,7 @@ def _call_single(
             output_text=text,
         )
 
+    # A failed stream or smaller failed provider must never evict history.
+    if messages is not None and retained is not original:
+        messages[:] = retained
     return result

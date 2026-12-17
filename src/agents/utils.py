@@ -13,6 +13,8 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
+from src.prompt_history import ToolFeedback
+
 
 # ---------------------------------------------------------------------------
 # JSON parsing
@@ -263,17 +265,17 @@ def trim_conversation(conversation: list[dict], max_turns: int = 12) -> list[dic
     return [conversation[0], *conversation[start:]]
 
 
-def begin_tool_exchange(conversation: list[dict], raw: str, max_turns: int) -> list[dict]:
+def begin_tool_exchange(conversation: list[dict], raw: str, max_turns: int | None = None) -> list[dict]:
     """Reserve the actual feedback message before deciding which reads to repeat.
 
-    The caller fills the last message's content after rendering the batch.
-    Trimming preserves the same message objects in the full conversation.
+    The caller finishes the feedback after rendering the batch. Live agents
+    defer trimming until the provider counts the complete prompt.
     """
     conversation.extend([
         {"role": "assistant", "content": raw},
-        {"role": "user", "content": ""},
+        ToolFeedback(),
     ])
-    return trim_conversation(conversation, max_turns)
+    return conversation if max_turns is None else trim_conversation(conversation, max_turns)
 
 
 def validate_plan_payload(parsed: dict) -> Optional[str]:
