@@ -25,6 +25,7 @@ Protocol notes (small-model optimised):
 
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -33,7 +34,7 @@ from src.llm_client import AgentRole, call_llm, ModelChoice, span_model_name
 from src.settings import get_settings
 from src.telemetry import span_llm_call, span_tool_call, TelemetryContext
 from src.tools import dispatch
-from src.tools.file_ops import get_created_files
+from src.tools.file_ops import get_created_files, record_milestone_read, stage_file_read
 from src.code_index.repo_map import repo_map_for_workspace
 from src.code_index.sync import index_available
 from src.tools.tool_contracts import normalize_tool_args, validate_tool_call
@@ -910,20 +911,26 @@ def _prefetch_context_refs(
 ) -> tuple[str, int, int]:
     """Read the pointed-at ranges now. Returns (markdown, count, chars)."""
     blocks: list[str] = []
+    tool_limit = get_settings().runtime.context.tool_result_max_chars
     used = 0
     for ref in refs:
-        result = dispatch("read_file", {
-            "file_path": ref["path"],
-            "offset": ref["start"],
-            "limit": ref["end"] - ref["start"] + 1,
-        })
-        if not result.get("success"):
+        result = stage_file_read(
+            ref["path"], offset=ref["start"], limit=ref["end"] - ref["start"] + 1,
+        )
+        if not result.get("success") or not result.get("content"):
             continue
-        block = render_tool_feedback("read_file", result)
+        # Accept the staged range as a whole. A second truncation during
+        # rendering could leave only metadata while crediting the entire read.
+        if len(result["content"]) > tool_limit:
+            continue
+        block = render_tool_feedback("read_file", result, limit=sys.maxsize)
+        if len(block) > tool_limit:
+            continue
         if used + len(block) > budget_chars:
             break
         blocks.append(block)
         used += len(block)
+        record_milestone_read(result)
         ledger.record_visible(result, 0)
     if not blocks:
         return "", 0, 0
