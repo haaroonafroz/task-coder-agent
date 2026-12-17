@@ -1,0 +1,163 @@
+"""Preflight the prompt for a single provider attempt, independently of usage billing."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
+
+from openai import APIError, APIStatusError, OpenAI
+
+if TYPE_CHECKING:
+    from src.llm_client import ResolvedModelConfig
+
+
+@dataclass(frozen=True)
+class PromptBudget:
+    context_length: int
+    context_source: str
+    prompt_tokens: int
+    count_source: str
+    estimated: bool
+    output_tokens: int
+    safety_margin: int = 256
+
+    @property
+    def prompt_limit(self) -> int:
+        return self.context_length - self.output_tokens - self.safety_margin
+
+    def check(self, model_used: str) -> None:
+        if self.prompt_tokens > self.prompt_limit:
+            raise ValueError(
+                f"{model_used} context window exceeded: prompt={self.prompt_tokens} "
+                f"({self.count_source}), max_tokens={self.output_tokens}, "
+                f"margin={self.safety_margin}, context_length={self.context_length} "
+                f"({self.context_source}). Shorten the prompt, reduce max_tokens, "
+                "or choose a provider with a larger context window."
+            )
+
+
+@dataclass
+class _ServerInfo:
+    expires: float
+    limit: int | None
+    count_unsupported: bool = False
+
+
+# Cache metadata briefly, including absent limits. Never cache prompts or clients.
+_servers: dict[tuple[str, str, str, str], _ServerInfo] = {}
+_lock = threading.Lock()
+
+
+def reset_server_limits() -> None:
+    with _lock:
+        _servers.clear()
+
+
+def _positive(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _discover_limit(client: OpenAI, cfg: ResolvedModelConfig) -> int | None:
+    if cfg.adapter == "llamacpp_qwen":
+        # /props reports the running slot size, which can be below training capacity.
+        root = cfg.base_url.rstrip("/").removesuffix("/v1")
+        props = client.get(f"{root}/props", cast_to=object, options={"params": {"model": cfg.model_name}})
+        settings = props.get("default_generation_settings") if isinstance(props, dict) else None
+        return _positive(settings.get("n_ctx")) if isinstance(settings, dict) else None
+
+    payload = client.get("/models", cast_to=object)
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(models, list):
+        for model in models:
+            if isinstance(model, dict) and model.get("id") == cfg.model_name:
+                return _positive(model.get("max_model_len")) or _positive(model.get("context_length"))
+    return None
+
+
+def _server_info(client: OpenAI, cfg: ResolvedModelConfig) -> _ServerInfo:
+    key = (cfg.backend, cfg.base_url, cfg.adapter, cfg.model_name)
+    now = time.monotonic()
+    with _lock:
+        cached = _servers.get(key)
+        if cached and now < cached.expires:
+            return cached
+    try:
+        limit = _discover_limit(client, cfg)
+    except (APIError, OSError, ValueError):
+        limit = None
+    info = _ServerInfo(now + 60, limit)
+    with _lock:
+        for stale in [k for k, v in _servers.items() if v.expires <= now]:
+            del _servers[stale]
+        _servers[key] = info
+    return info
+
+
+@lru_cache(maxsize=4)
+def _cached_tokenizer(model: str):
+    """Use only the selected model's local tokenizer. Never download weights or run model code."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        from tokenizers import Tokenizer
+
+        path = try_to_load_from_cache(model, "tokenizer.json")
+        if isinstance(path, str):
+            tokenizer = Tokenizer.from_file(path)
+            tokenizer.no_truncation()
+            tokenizer.no_padding()
+            return tokenizer
+    except Exception:
+        # Local caches can contain incompatible tokenizer formats.
+        pass
+    return None
+
+
+def _estimate(model: str, kwargs: dict[str, Any]) -> tuple[int, str]:
+    # The harness embeds tool descriptions in system/user messages. Include
+    # native schemas too if present, with headroom for role and generation markers.
+    prompt = {k: kwargs[k] for k in ("messages", "tools", "response_format") if k in kwargs}
+    serialized = json.dumps(prompt, ensure_ascii=False, separators=(",", ":"))
+    overhead = 8 * (len(kwargs["messages"]) + 1)
+    tokenizer = _cached_tokenizer(model)
+    if tokenizer is not None:
+        count = len(tokenizer.encode(serialized, add_special_tokens=False).ids)
+        return count + overhead, "tokenizer_estimate"
+    # Allow three UTF-8 bytes per token, rounded up, instead of four characters.
+    return (len(serialized.encode("utf-8")) + 2) // 3 + overhead, "utf8_estimate"
+
+
+def resolve_prompt_budget(
+    client: OpenAI, cfg: ResolvedModelConfig, kwargs: dict[str, Any]
+) -> PromptBudget:
+    """Budget the final chat request, including the actual generation field."""
+    output = _positive(kwargs.get("max_completion_tokens", kwargs.get("max_tokens")))
+    if output is None:
+        raise ValueError(f"{cfg.backend}/{cfg.model_name} requires a positive max_tokens")
+    probe = client.with_options(timeout=2.0, max_retries=0)
+    server = _server_info(probe, cfg)
+    window, source = cfg.context_length, cfg.context_source
+    if server.limit is not None and server.limit < window:
+        window, source = server.limit, "server"
+
+    count = None
+    if cfg.adapter == "llamacpp_qwen" and not server.count_unsupported:
+        # Match the SDK's extra_body merge so the server applies the same template.
+        body = kwargs.copy()
+        body.update(body.pop("extra_body", {}))
+        try:
+            data = probe.post("/chat/completions/input_tokens", cast_to=object, body=body)
+            if isinstance(data, dict):
+                count = _positive(data.get("input_tokens"))
+        except APIStatusError as exc:
+            if exc.status_code in (404, 405, 501):
+                server.count_unsupported = True
+        except (APIError, OSError, ValueError):
+            pass
+    if count is not None:
+        return PromptBudget(window, source, count, "llamacpp.input_tokens", False, output)
+    count, method = _estimate(cfg.model_name, kwargs)
+    return PromptBudget(window, source, count, method, True, output)
