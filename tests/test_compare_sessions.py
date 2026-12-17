@@ -116,3 +116,159 @@ def test_compare_reports_missing_segment(cs, tmp_path: Path) -> None:
     pairs = tmp_path / "pairs.csv"
     pairs.write_text("task,baseline,candidate\nt1,nope#1,nope#2\n", encoding="utf-8")
     assert cs.main(["--sessions-dir", str(tmp_path), "compare", "--pairs", str(pairs)]) == 1
+
+
+def test_cache_share_weights_only_compatible_measurements(cs):
+    events = [
+        _ev("llm.stream.end", tokens_prompt=100, tokens_cached=100),
+        _ev("llm.call", tokens_prompt=100, tokens_cached=0, tokens_prefill=100,
+            ttft_ms=0, prefill_ms=100, server_prompt_ms=0),
+        _ev("llm.call", tokens_prompt=900, tokens_cached=800, tokens_prefill=100,
+            tokens_estimated=True, tokens_prompt_source="usage.prompt_tokens"),
+        _ev("llm.call", tokens_prompt=10, tokens_estimated=True, tokens_cached=9),
+        _ev("llm.call", tokens_prompt=10, tokens_cached=1, tokens_prompt_source="estimated"),
+        _ev("llm.call", tokens_prompt=10, tokens_cached=11),
+        _ev("llm.call", tokens_prompt=10, tokens_cached=5, tokens_prefill=2),
+        _ev("llm.call", tokens_prompt=10, tokens_cached=None, ttft_ms=None, prefill_ms=50),
+        _ev("llm.call", tokens_prompt=0, tokens_cached=0),
+    ]
+    m = cs.segment_metrics(events)
+    assert m["llm_calls"] == 8
+    assert m["measured_calls"] == 2 and m["measured_prompt"] == 1000
+    assert m["cache_share"] == pytest.approx(0.8)
+    assert m["calls"][0]["ttft"] == m["calls"][0]["server"] == 0
+    assert m["calls"][-2]["ttft"] is None
+
+
+def test_legacy_call_has_no_cache_or_server_time(cs):
+    metrics = cs.segment_metrics(_two_runs()[:2])
+    assert metrics["cache_share"] is metrics["cached_tokens"] is None
+    assert metrics["measured_calls"] == 0
+    assert metrics["calls"][0]["ttft"] == 500
+    assert metrics["calls"][0]["server"] is None
+
+
+def test_duplicate_read_fingerprints_exclude_source_and_distinguish_edits(cs):
+    from src.agents.tool_diagnostics import event_diagnostics
+
+    def read(content):
+        result = dict(success=True, workspace_relative_path="private-name.py",
+                      content=content, start_line=1, end_line=3)
+        info = event_diagnostics("read_file", {}, result, 0)
+        assert content not in json.dumps(info) and "private-name" not in json.dumps(info)
+        return _ev("tool.result", tool="read_file", success=True, **info)
+
+    call = _ev("llm.call", role="worker")
+    m = cs.segment_metrics([
+        call, read("original"), call, read("original"), call, read("modified"),
+        call, _ev("tool.result", tool="read_symbol", success=True, unchanged=True),
+        _ev("llm.call", role="reviewer"), read("original"),
+    ])
+    assert [c["duplicates"] for c in m["calls"]] == [0, 1, 0, 1, 0]
+    assert [c["suppressed"] for c in m["calls"]] == [0, 0, 0, 1, 0]
+
+
+def test_compare_conditions_and_separate_cache_states(cs, tmp_path, capsys):
+    folder = tmp_path / "logs"
+    folder.mkdir()
+    events = []
+    for model, cached in [("a", 0), ("a", 10), ("a", 90), ("a", 100), ("b", 50)]:
+        events.extend([
+            _ev("session.started", request="task", model=model),
+            _ev("llm.call", tokens_prompt=100, tokens_cached=cached, tokens_prefill=100-cached,
+                ttft_ms=5, server_prompt_ms=2, model_used=model),
+            _ev("mission.complete", status="passed", total_elapsed_ms=200),
+        ])
+    (folder / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    pairs = tmp_path / "pairs.csv"
+    pairs.write_text("task,baseline,candidate\ncold,logs#1,logs#2\nwarm,logs#3,logs#4\nbad,logs#1,logs#5\n")
+    meta = tmp_path / "meta.csv"
+    meta.write_text(
+        "segment,cache_state,workspace_revision,settings_id,server_build,template,sampling\n"
+        "logs#1,cold,rev1,s1,b1,t1,p1\nlogs#2,cold,rev1,s1,b1,t1,p1\n"
+        "logs#3,warm,rev1,s1,b1,t1,p1\nlogs#4,warm,rev1,s1,b1,t1,p1\n"
+        "logs#5,warm,rev2,s2,b2,t2,p2\n"
+    )
+    assert cs.main(["compare", "--sessions-dir", str(tmp_path), "--pairs", str(pairs),
+                    "--metadata", str(meta), "--calls"]) == 0
+    report = capsys.readouterr().out
+    for key in ["models", *cs.CONDITIONS]:
+        assert key + " differ" in report
+    totals = report.split("## Totals")[1]
+    assert "| cache share | 0.00% | 10.00% |" in totals
+    assert "| cache share | 90.00% | 100.00% |" in totals
+    assert "Excluded from totals" in totals
+    assert "TTFT ms" in report and "Server prompt ms" in report
+    assert cs.main(["show", "logs#1", "--sessions-dir", str(tmp_path)]) == 0
+    assert "0.00% over 1/1" in capsys.readouterr().out
+
+
+def test_offline_replays_are_repeatable_and_exercise_real_tools(cs, tmp_path, capsys, monkeypatch):
+    from scripts import replay_context
+
+    monkeypatch.setattr(replay_context, "call_llm", lambda **kw: pytest.fail("unexpected provider"))
+    runs = []
+    for label in ("first", "second"):
+        assert replay_context.main(["--output", str(tmp_path / label)]) == 0
+        runs.append(capsys.readouterr().out)
+    assert runs[0] == runs[1]
+    segments = cs.load_segments(tmp_path)
+    review, retry, edit = [cs.segment_metrics(segments[f"first#{i}"].events) for i in (1, 2, 3)]
+    assert [m["llm_calls"] for m in (review, retry, edit)] == [12, 4, 6]
+    assert all(m["status"] == "passed" and m["cache_share"] is None for m in (review, retry, edit))
+    assert review["calls"][7]["prefix"] == 13
+    assert review["calls"][8]["prefix"] == 1  # Current 16-message window, before CM-06.
+    assert retry["calls"][2]["duplicates"] == 1
+    assert edit["calls"][2]["suppressed"] == 1
+    assert edit["calls"][4]["tracked"] == 1 and edit["calls"][4]["duplicates"] == 0
+
+
+def test_live_probe_uses_real_telemetry_and_discards_model_actions(cs, tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from types import SimpleNamespace
+    from scripts import replay_context
+    from src.settings import MissionsSettings, ProviderConfig
+
+    settings = MissionsSettings()
+    settings.llm.providers = [ProviderConfig(id="demo", base_url="http://example.invalid/v1")]
+    monkeypatch.setattr(replay_context, "get_settings", lambda: settings)
+    client = MagicMock()
+    client.chat.completions.create.return_value = [SimpleNamespace(
+        choices=[], usage={"prompt_tokens": 10, "completion_tokens": 1},
+        timings={"cache_n": 8, "prompt_n": 2, "prompt_ms": 3},
+    )]
+    monkeypatch.setattr("src.llm_client._build_client", lambda cfg: client)
+    assert replay_context.main(["--scenario", "edit", "--provider", "demo", "--cache-state",
+                                "cold", "--output", str(tmp_path / "live")]) == 0
+    m = cs.segment_metrics(cs.load_segments(tmp_path)["live#1"].events)
+    assert m["status"] == "passed"
+    assert m["cache_share"] == pytest.approx(0.8) and m["measured_calls"] == 6
+    assert all(c["fresh"] == 2 and c["server"] == 3 for c in m["calls"])
+    assert client.chat.completions.create.call_count == 6
+    assert all(c.kwargs["max_tokens"] == 1 for c in client.chat.completions.create.call_args_list)
+
+
+def test_compare_totals_use_token_weighting_across_pairs(cs, tmp_path, capsys):
+    folder = tmp_path / "bench"
+    folder.mkdir()
+    events = []
+    for prompt, cached in [(10, 10), (10, 0), (90, 0), (90, 45)]:
+        events.extend([
+            _ev("session.started", request="task", model="m", cache_state="cold"),
+            _ev("llm.call", tokens_prompt=prompt, tokens_cached=cached, tokens_prefill=prompt-cached),
+            _ev("mission.complete", status="passed"),
+        ])
+    (folder / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    pairs = tmp_path / "pairs.csv"
+    pairs.write_text("task,baseline,candidate\na,bench#1,bench#2\nb,bench#3,bench#4\n")
+    args = ["compare", "--sessions-dir", str(tmp_path), "--pairs", str(pairs)]
+    assert cs.main(args) == 0
+    totals = capsys.readouterr().out.split("## Totals")[1]
+    assert "| cache share | 10.00% | 45.00% |" in totals
+    assert "| fresh tokens | 90 | 55 |" in totals
+    assert "| cache coverage | 2/2 | 2/2 |" in totals
+    assert "unverified" in totals
+    meta = tmp_path / "meta.csv"
+    meta.write_text("segment,cache_state\nbench#1,warm\n")
+    assert cs.main([*args, "--metadata", str(meta)]) == 1
+    assert "conflicting cache_state" in capsys.readouterr().out

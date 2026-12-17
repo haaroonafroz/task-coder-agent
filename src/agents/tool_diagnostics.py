@@ -100,6 +100,15 @@ def event_diagnostics(
         if key in result:
             payload[key] = result[key]
 
+    if tool_name in {"read_file", "read_symbol"} and result.get("success"):
+        # Identify repeated resolved ranges without putting file contents in the log.
+        if result.get("content") and result.get("workspace_relative_path"):
+            identity = [result["workspace_relative_path"], result.get("start_line"),
+                        result.get("end_line"), result["content"]]
+            payload["read_fingerprint"] = hashlib.sha256(
+                json.dumps(identity, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:24]
+
     if tool_name in {"run_shellscript", "run_pytest", "run_linter"}:
         payload["stdout_tail"] = redact_text(result.get("stdout", ""))
         payload["stderr_tail"] = redact_text(result.get("stderr", ""))
