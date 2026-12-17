@@ -20,6 +20,8 @@ from src.agents.briefs import (
 )
 from src.agents.llm_stream_events import stream_context_for
 from src.agents.tool_diagnostics import compact_event_args, event_diagnostics, redact_text
+from src.agents.read_ledger import ReadLedger
+from src.agents.tool_feedback import render_tool_feedback
 from src.agents.utils import parse_agent_turn, trim_conversation
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
@@ -28,6 +30,7 @@ from src.session import SessionContext
 from src.settings import get_settings
 from src.telemetry import TelemetryContext, span_llm_call, span_tool_call
 from src.tools import dispatch
+from src.tools.code_nav import active_nav_tools, code_nav_tools_md
 from src.tools.tool_contracts import normalize_tool_args, validate_tool_call
 
 _ROOT = Path(__file__).parent.parent.parent
@@ -171,6 +174,18 @@ def _safe_tool_feedback(result: dict[str, Any]) -> str:
     return redact_text(serialized, limit=_MAX_ASK_FEEDBACK_CHARS)
 
 
+def _ask_feedback_block(tool_name: str, result: dict[str, Any]) -> str:
+    """Tool result block for the Ask LLM, with secrets masked."""
+    if not get_settings().runtime.context.text_tool_results:
+        return (
+            f"Tool result for `{tool_name}`:\n```json\n"
+            f"{_safe_tool_feedback(result)}\n```"
+        )
+    block = render_tool_feedback(tool_name, result, limit=_MAX_ASK_FEEDBACK_CHARS)
+    # Mask only: the block is already bounded, and redact_text would keep the tail if cut.
+    return redact_text(block, limit=len(block) + 1)
+
+
 def _extract_calls(
     parsed: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], Optional[str], Optional[str]]:
@@ -209,6 +224,7 @@ def run_ask(
         recent_messages=recent_messages,
     )
     conversation: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+    read_ledger = ReadLedger.from_settings(16)
 
     tool_calls = 0
     invalid_json = 0
@@ -220,7 +236,7 @@ def run_ask(
                 messages=trim_conversation(conversation, max_turns=16),
                 model=model,
                 max_tokens=role_cfg.max_tokens,
-                system_prompt=_ASK_MD,
+                system_prompt=_ASK_MD + code_nav_tools_md(),
                 json_mode=True,
                 role="ask",
                 stream_context=stream_context_for(
@@ -271,7 +287,7 @@ def run_ask(
             args = normalize_tool_args(tool_name, call.get("args", {}) or {})
             reasoning = str(call.get("reasoning", "") or "")
 
-            if tool_name not in _ASK_READ_TOOLS:
+            if tool_name not in _ASK_READ_TOOLS | active_nav_tools():
                 tool_result = {
                     "success": False,
                     "error_category": "ask_tool_denied",
@@ -282,7 +298,7 @@ def run_ask(
                 }
                 duration_ms = 0.0
             else:
-                contract_error = validate_tool_call(tool_name, args, active_tools=_ASK_READ_TOOLS)
+                contract_error = validate_tool_call(tool_name, args, active_tools=_ASK_READ_TOOLS | active_nav_tools())
                 if contract_error:
                     tool_result = contract_error
                     duration_ms = 0.0
@@ -303,6 +319,8 @@ def run_ask(
                     with span_tool_call(tool_name, "ask", session=telemetry):
                         tool_result = dispatch(tool_name, args)
                     duration_ms = (time.perf_counter() - started) * 1000.0
+                    if tool_name in ("read_file", "read_symbol"):
+                        tool_result = read_ledger.observe(args, tool_result, len(conversation))
 
             tool_calls += 1
             if emitter:
@@ -315,10 +333,7 @@ def run_ask(
                     call_index=tool_calls,
                     **event_diagnostics(tool_name, args, tool_result, duration_ms),
                 )
-            outputs.append(
-                f"Tool result for `{tool_name}`:\n```json\n"
-                f"{_safe_tool_feedback(tool_result)}\n```"
-            )
+            outputs.append(_ask_feedback_block(tool_name, tool_result))
             if tool_calls >= _MAX_ASK_TOOL_CALLS:
                 break
 
@@ -337,6 +352,7 @@ def run_ask(
                 ),
             },
         ])
+        read_ledger.commit(len(conversation) - 1)
 
     # Budget exhausted: force a final prose answer from what we've gathered.
     ensure_not_cancelled(cancel_check)
@@ -355,7 +371,7 @@ def run_ask(
             ],
             model=model,
             max_tokens=role_cfg.max_tokens,
-            system_prompt=_ASK_MD,
+            system_prompt=_ASK_MD + code_nav_tools_md(),
             json_mode=True,
             role="ask",
             stream_context=stream_context_for(

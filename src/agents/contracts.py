@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -418,7 +419,7 @@ def hotfix_milestone_from_review(
         for finding in findings
         for criterion in finding.fix_criteria
     ]
-    return hotfix_milestone_from_route(
+    milestone = hotfix_milestone_from_route(
         RouteDecision(
             route="hotfix",
             confidence="high",
@@ -431,3 +432,23 @@ def hotfix_milestone_from_review(
         report.summary,
         milestone_id=milestone_id,
     )
+    milestone["context_refs"] = _context_refs_from_findings(findings)
+    return milestone
+
+
+_EVIDENCE_REF_RE = re.compile(r"([\w./-]+\.\w+):(\d+)")
+
+
+def _context_refs_from_findings(findings: list) -> list[dict[str, Any]]:
+    """Turn ``path:line`` evidence into reading pointers (sanitised later by the worker)."""
+    refs: list[dict[str, Any]] = []
+    for finding in findings:
+        for text in finding.evidence:
+            for match in _EVIDENCE_REF_RE.finditer(str(text)):
+                line_no = int(match.group(2))
+                refs.append({
+                    "path": match.group(1),
+                    "lines": f"{max(1, line_no - 15)}-{line_no + 25}",
+                    "why": str(finding.title),
+                })
+    return refs

@@ -9,7 +9,9 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from src.agents.tool_diagnostics import compact_event_args, compact_tool_result, event_diagnostics
+from src.agents.tool_diagnostics import compact_event_args, event_diagnostics
+from src.agents.read_ledger import ReadLedger
+from src.agents.tool_feedback import render_tool_feedback
 from src.agents.utils import parse_agent_turn, validate_plan_payload, trim_conversation
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
@@ -18,6 +20,9 @@ from src.telemetry import span_llm_call, span_tool_call, TelemetryContext
 from src.tools import dispatch
 from src.tools.tool_contracts import normalize_tool_args, validate_tool_call
 from src.agents.llm_stream_events import stream_context_for
+from src.code_index.repo_map import repo_map_for_workspace
+from src.code_index.sync import index_available
+from src.tools.code_nav import active_nav_tools, code_nav_tools_md
 
 _ORCHESTRATOR_READ_TOOLS = frozenset({
     "list_directory",
@@ -42,6 +47,7 @@ _FILE_PATH_RE = re.compile(
     r"""['"`]?([\w./-]+\.(?:html|htm|py|js|jsx|ts|tsx|json|md|css|yaml|yml|toml|xml|vue))['"`]?""",
     re.IGNORECASE,
 )
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 _QUOTED_RE = re.compile(r"""['"]([^'"]{3,80})['"]""")
 _PORT_RE = re.compile(r"\b(?:localhost|127\.0\.0\.1):\d{2,5}\b")
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+")
@@ -54,7 +60,7 @@ You must NOT modify files — planning only.
 
 | Tool | Purpose |
 |------|---------|
-| `search_grep` | Find symbols, strings, URLs — **use this first** |
+| `search_grep` | Find symbols, strings, URLs — **use this first**. `files_only` lists matching files with counts; `context` (0–3) adds surrounding lines |
 | `read_file` | Read a slice (`offset`, `limit` lines) after grep narrows the target |
 | `list_directory` | Directory tree |
 | `project_info` | Ecosystem manifests and bounded file list |
@@ -63,6 +69,7 @@ You must NOT modify files — planning only.
 
 Rules:
 - **grep before read** — never read a whole large file without grep first.
+- Use `files_only` to find where something lives, then `read_file` with `offset`/`limit` on that file.
 - `read_file` must use `offset` and `limit` unless the file is tiny (<80 lines).
 - `target_files` in the final plan must be files you found via these tools.
 - Acceptance criteria describe observable behavior, not line numbers.
@@ -118,7 +125,7 @@ def build_workspace_orientation(
     max_grep_patterns: int = 6,
     max_matches_per_pattern: int = 8,
 ) -> str:
-    """Deterministic preflight: tree, project info, and grep hits (no full files)."""
+    """Deterministic preflight: tree, project info, repo map, and grep hits (no full files)."""
     sections: list[str] = ["## Session orientation (harness preflight)\n"]
 
     project = dispatch("project_info", {"max_entries": 80})
@@ -129,10 +136,42 @@ def build_workspace_orientation(
             f"- manifests: {', '.join(project.get('manifests') or []) or '(none)'}\n"
         )
 
-    tree = dispatch("list_directory", {"target_dir": ".", "max_depth": 4})
+    # Grep runs first: its hits focus the repo map. Sections are appended in the original order below.
+    patterns = _grep_patterns_from_request(user_request, previous_plan)[:max_grep_patterns]
+    grep_sections: list[str] = []
+    grep_files: list[str] = []
+    if patterns:
+        grep_sections.append("### Grep preflight\n")
+        for pattern in patterns:
+            result = dispatch("search_grep", {"query": pattern, "target_dir": "."})
+            if not result.get("success"):
+                continue
+            matches = result.get("matches") or []
+            if not matches:
+                grep_sections.append(f"- `{pattern}` → no matches\n")
+                continue
+            grep_files.extend(str(match.get("file", "")) for match in matches)
+            lines = []
+            for match in matches[:max_matches_per_pattern]:
+                lines.append(
+                    f"  {match.get('file')}:{match.get('line_no')}: "
+                    f"{str(match.get('text', '')).strip()[:120]}"
+                )
+            extra = int(result.get("total_matches", len(matches))) - max_matches_per_pattern
+            suffix = f"  … +{extra} more\n" if extra > 0 else ""
+            grep_sections.append(f"- `{pattern}`\n" + "\n".join(lines) + "\n" + suffix)
+
+    index_on = index_available(workspace_root)
+    tree = dispatch("list_directory", {"target_dir": ".", "max_depth": 2 if index_on else 4})
     if tree.get("success"):
-        tree_text = str(tree.get("tree", ""))[:4000]
+        tree_cap = 1500 if index_on else 4000
+        tree_text = str(tree.get("tree", ""))[:tree_cap]
         sections.append(f"### Directory tree\n```\n{tree_text}\n```\n")
+
+    if index_on:
+        repo_md = _repo_map_section(workspace_root, user_request, previous_plan, patterns, grep_files)
+        if repo_md:
+            sections.append(repo_md)
 
     if previous_plan:
         completed = [
@@ -147,28 +186,34 @@ def build_workspace_orientation(
                 + "\n"
             )
 
-    patterns = _grep_patterns_from_request(user_request, previous_plan)[:max_grep_patterns]
-    if patterns:
-        sections.append("### Grep preflight\n")
-        for pattern in patterns:
-            result = dispatch("search_grep", {"query": pattern, "target_dir": "."})
-            if not result.get("success"):
-                continue
-            matches = result.get("matches") or []
-            if not matches:
-                sections.append(f"- `{pattern}` → no matches\n")
-                continue
-            lines = []
-            for match in matches[:max_matches_per_pattern]:
-                lines.append(
-                    f"  {match.get('file')}:{match.get('line_no')}: "
-                    f"{str(match.get('text', '')).strip()[:120]}"
-                )
-            extra = len(matches) - max_matches_per_pattern
-            suffix = f"  … +{extra} more\n" if extra > 0 else ""
-            sections.append(f"- `{pattern}`\n" + "\n".join(lines) + "\n" + suffix)
-
+    sections.extend(grep_sections)
     return "\n".join(sections)
+
+
+def _repo_map_section(
+    workspace_root: Path,
+    user_request: str,
+    previous_plan: Optional[dict[str, Any]],
+    patterns: list[str],
+    grep_files: list[str],
+) -> str:
+    """Ranked repo map focused on grep hits, planned files, and paths named in the request."""
+    focus: set[str] = set(grep_files)
+    focus.update(match.group(1) for match in _FILE_PATH_RE.finditer(user_request))
+    for milestone in (previous_plan or {}).get("milestones", []):
+        focus.update(str(path) for path in milestone.get("target_files") or [])
+    focus_names = [pattern for pattern in patterns if _IDENT_RE.fullmatch(pattern)]
+    budget = get_settings().runtime.context.repo_map_tokens_orchestrator
+    result = repo_map_for_workspace(
+        workspace_root,
+        focus_files=sorted(path for path in focus if path),
+        focus_names=focus_names,
+        budget_tokens=budget,
+    )
+    if result is None or not result.text:
+        return ""
+    print(f"  [CodeIndex] repo map {len(result.text)} chars, {result.files} files, {result.elapsed_ms:.0f} ms")
+    return f"### Repo map (ranked)\n```\n{result.text}\n```\n"
 
 
 def run_orchestration_explore(
@@ -225,12 +270,13 @@ def run_orchestration_explore(
             f"```json\n{json.dumps(triage_report, indent=2)[:8000]}\n```\n\n"
         )
     user_turn += (
-        f"{_EXPLORE_TOOLS_MD}\n"
+        f"{_EXPLORE_TOOLS_MD}{code_nav_tools_md()}\n"
         "Explore the workspace with read-only tools, then emit "
         '`{"action": "plan", "plan": {...}}`.'
     )
 
     conversation: list[dict[str, Any]] = [{"role": "user", "content": user_turn}]
+    read_ledger = ReadLedger.from_settings(16)
     tool_call_count = 0
     non_json_retries = 0
 
@@ -310,7 +356,7 @@ def run_orchestration_explore(
             tool_args = normalize_tool_args(tool_name, call.get("args", {}) or {})
             reasoning = str(call.get("reasoning", "") or "")
 
-            if tool_name not in _ORCHESTRATOR_READ_TOOLS:
+            if tool_name not in _ORCHESTRATOR_READ_TOOLS | active_nav_tools():
                 batch_results.append(
                     f"Tool `{tool_name}` is not available during exploration. "
                     f"Allowed: {sorted(_ORCHESTRATOR_READ_TOOLS)}"
@@ -320,10 +366,7 @@ def run_orchestration_explore(
             contract_error = validate_tool_call(tool_name, tool_args)
             if contract_error:
                 tool_call_count += 1
-                batch_results.append(
-                    f"Tool result for `{tool_name}`:\n```json\n"
-                    f"{compact_tool_result(contract_error)}\n```"
-                )
+                batch_results.append(render_tool_feedback(tool_name, contract_error))
                 continue
 
             print(
@@ -345,6 +388,8 @@ def run_orchestration_explore(
             started = time.perf_counter()
             with span_tool_call(tool_name, "orchestrator_explore", session=session):
                 tool_result = dispatch(tool_name, tool_args)
+            if tool_name in ("read_file", "read_symbol"):
+                tool_result = read_ledger.observe(tool_args, tool_result, len(conversation))
             tool_call_count += 1
             duration_ms = (time.perf_counter() - started) * 1000.0
 
@@ -359,16 +404,14 @@ def run_orchestration_explore(
                     **event_diagnostics(tool_name, tool_args, tool_result, duration_ms),
                 )
 
-            batch_results.append(
-                f"Tool result for `{tool_name}`:\n```json\n"
-                f"{compact_tool_result(tool_result)}\n```"
-            )
+            batch_results.append(render_tool_feedback(tool_name, tool_result))
 
         feedback = "\n\n".join(batch_results)
         if call_note:
             feedback = f"{call_note}\n\n{feedback}"
         conversation.append({"role": "assistant", "content": raw})
         conversation.append({"role": "user", "content": feedback})
+        read_ledger.commit(len(conversation) - 1)
 
     raise RuntimeError(
         f"Orchestrator exploration exhausted budget ({budget} tool calls) "

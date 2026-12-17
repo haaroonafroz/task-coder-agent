@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from src.settings import get_settings, migrate_from_env_file, reset_settings, update_settings
-from src.settings.store import save_settings, settings_path, secrets_path
+from src.settings.store import SettingsFileError, load_settings, settings_path, secrets_path
 
 
 def test_defaults_boot_without_env(tmp_path: Path, monkeypatch) -> None:
@@ -20,6 +22,35 @@ def test_defaults_boot_without_env(tmp_path: Path, monkeypatch) -> None:
     assert settings.roles.worker.max_tokens == 12288
     assert settings.roles.ask.max_tokens == 4096
     assert settings.roles.compact.thinking_enabled is False
+
+
+@pytest.mark.parametrize("payload", ["", " \n", "{}"])
+def test_empty_settings_load_defaults(tmp_path: Path, monkeypatch, payload: str) -> None:
+    monkeypatch.setenv("TASK_CODER_HOME", str(tmp_path))
+    settings_path().write_text(payload, encoding="utf-8")
+    assert load_settings().runtime.context.text_tool_results is True
+    assert settings_path().read_text(encoding="utf-8") == payload
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ('{\n  // invalid JSON comment\n  "llm": {"providers": []}\n}', r"Invalid JSON.*line 2, column 3"),
+        ("null", r"Invalid settings.*document"),
+        ('{"llm": {"providers": [{"id": "local"}]}}', r"Invalid settings.*llm\.providers\.0\.base_url"),
+    ],
+)
+def test_invalid_settings_are_not_treated_as_empty(
+    tmp_path: Path, monkeypatch, payload: str, message: str
+) -> None:
+    path = settings_path(tmp_path)
+    path.write_text(payload, encoding="utf-8")
+    with monkeypatch.context() as env:
+        env.setenv("TASK_CODER_HOME", str(tmp_path))
+        with pytest.raises(SettingsFileError, match=message) as error:
+            load_settings()
+    assert str(path) in str(error.value)
+    assert path.read_text(encoding="utf-8") == payload
 
 
 def test_migrate_from_env_file(tmp_path: Path) -> None:
@@ -66,6 +97,10 @@ def test_update_settings_persists_and_redacts(tmp_path: Path, monkeypatch) -> No
     })
     settings = get_settings()
     assert settings.provider("local").api_key == "secret-key"
+    reloaded = load_settings()
+    assert reloaded.fallback_ids() == ["local"]
+    assert reloaded.provider("local").model == "qwen"
+    assert reloaded.provider("local").api_key == "secret-key"
     dumped = settings.persistable_dict()
     assert "api_key" not in dumped["llm"]["providers"][0]
     redacted = settings.redacted_dict()
@@ -104,3 +139,17 @@ def test_empty_api_key_preserves_existing(tmp_path: Path, monkeypatch) -> None:
     }
     preserved = _preserve_secrets(current, patch)
     assert preserved["llm"]["providers"][0]["api_key"] == "keep-me"
+
+
+def test_context_settings_defaults_and_legacy_load(tmp_path: Path, monkeypatch) -> None:
+    from src.settings.schema import MissionsSettings
+
+    monkeypatch.setenv("TASK_CODER_HOME", str(tmp_path / "home"))
+    reset_settings()
+    settings = get_settings()
+    assert settings.runtime.context.text_tool_results is True
+    assert settings.runtime.context.context_refs_prefetch is False
+
+    legacy = MissionsSettings.model_validate({"runtime": {"max_worker_tool_calls": 7}})
+    assert legacy.runtime.context.read_file_dedupe is True
+    assert legacy.runtime.max_worker_tool_calls == 7

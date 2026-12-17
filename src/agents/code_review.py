@@ -11,8 +11,11 @@ from typing import Any, Callable, Optional
 from src.agents.contracts import ReviewReport, normalize_review_report
 from src.agents.llm_stream_events import stream_context_for
 from src.agents.orchestrator_explore import build_workspace_orientation
-from src.agents.tool_diagnostics import compact_event_args, compact_tool_result, event_diagnostics
+from src.agents.tool_diagnostics import compact_event_args, event_diagnostics
+from src.agents.read_ledger import ReadLedger
+from src.agents.tool_feedback import render_tool_feedback
 from src.agents.utils import parse_agent_turn, trim_conversation
+from src.tools.code_nav import active_nav_tools, code_nav_tools_md
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
 from src.settings import get_settings
@@ -46,7 +49,8 @@ _TOOLS_MD = """\
 Use only: project_info, probe_dependency, list_directory, search_grep, read_file,
 git_diff, view_git_log, run_checks, run_shellscript.
 
-Search before reading large files. You cannot write, patch, install, commit, or
+Search before reading large files. Use `search_grep` with `files_only` to find where
+something lives, then `read_file` with `offset`/`limit` on that file. You cannot write, patch, install, commit, or
 start services. run_shellscript uses the read-only `review` profile: dependency
 presence probes (`python -c` with importlib find_spec, `python -m pip show/list`),
 `git status/diff/log`, `rg`, and listing only. Use probe_dependency first instead
@@ -62,7 +66,7 @@ Single tool:
 Batch (up to 3):
 {"calls":[
   {"tool":"git_diff","args":{},"reasoning":"Inspect current changes."},
-  {"tool":"read_file","args":{"file_path":"app.py"},"reasoning":"Read changed file."}
+  {"tool":"read_file","args":{"file_path":"app.py","offset":1,"limit":120},"reasoning":"Read the top of the changed file."}
 ]}
 
 Finish with:
@@ -91,7 +95,7 @@ def run_code_review(
     prompt = (
         f"{orientation}\n\n"
         f"## User request\n{user_request}\n\n"
-        f"{_TOOLS_MD}\n"
+        f"{_TOOLS_MD}{code_nav_tools_md()}\n"
     )
     if verification_of:
         prompt += (
@@ -105,6 +109,7 @@ def run_code_review(
         '{"action":"review","report":{...}}.'
     )
     conversation: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+    read_ledger = ReadLedger.from_settings(16)
     tool_calls = 0
     invalid_json = 0
 
@@ -182,7 +187,7 @@ def run_code_review(
             tool_name = str(call.get("tool", "") or "")
             args = normalize_tool_args(tool_name, call.get("args", {}) or {})
             reasoning = str(call.get("reasoning", "") or "")
-            if tool_name not in _REVIEW_TOOLS:
+            if tool_name not in _REVIEW_TOOLS | active_nav_tools():
                 tool_result = {
                     "success": False,
                     "error_category": "review_tool_denied",
@@ -213,6 +218,8 @@ def run_code_review(
                     with span_tool_call(tool_name, phase, session=session):
                         tool_result = dispatch(tool_name, args)
                     duration_ms = (time.perf_counter() - started) * 1000.0
+                    if tool_name in ("read_file", "read_symbol"):
+                        tool_result = read_ledger.observe(args, tool_result, len(conversation))
             tool_calls += 1
             if emitter:
                 emitter.emit(
@@ -224,10 +231,7 @@ def run_code_review(
                     call_index=tool_calls,
                     **event_diagnostics(tool_name, args, tool_result, duration_ms),
                 )
-            outputs.append(
-                f"Tool result for `{tool_name}`:\n```json\n"
-                f"{compact_tool_result(tool_result)}\n```"
-            )
+            outputs.append(render_tool_feedback(tool_name, tool_result))
             if tool_calls >= review_budget:
                 break
 
@@ -243,6 +247,7 @@ def run_code_review(
                 ),
             },
         ])
+        read_ledger.commit(len(conversation) - 1)
 
     raise RuntimeError(
         f"Code Review exhausted {review_budget} read-only tool calls "

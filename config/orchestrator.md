@@ -34,6 +34,9 @@ You MUST output a single valid JSON object — no markdown fences, no explanatio
       "description": "<what must be implemented>",
       "depends_on": [],
       "target_files": ["<relative paths inside workspace/>"],
+      "context_refs": [
+        {"path": "<file you read or grep-matched>", "lines": "<start-end>", "symbol": "<optional name>", "why": "<one short reason>"}
+      ],
       "acceptance_criteria": [
         "<observable behavior that must be true>",
         "<another observable behavior>"
@@ -63,6 +66,7 @@ You MUST output a single valid JSON object — no markdown fences, no explanatio
   `workspace/` prefix.
 - **One layout per mission**: pick either a flat module (`email_validator.py`) OR a package (`validator/email.py`) — do not mix both in one mission.
 - **Target files are minimal**: list only files the worker must create or edit; omit `__init__.py` unless strictly required.
+- **Context refs are pointers, not code**: `context_refs` (optional, at most 6 per milestone) point the worker at code you already read or grep-matched during exploration. Only cite ranges you actually inspected; keep each span to about 120 lines; never paste code into the plan.
 - **Test ownership and anti-gaming**:
   - Existing acceptance test files remain protected during implementation.
   - Prefer protecting existing acceptance tests while allowing agent-owned

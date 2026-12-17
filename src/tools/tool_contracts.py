@@ -29,7 +29,14 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "search_grep": {
         "required": {"query": str},
-        "optional": {"target_dir": str, "max_results": int},
+        "optional": {
+            "target_dir": str,
+            "max_results": int,
+            "context": int,
+            "files_only": bool,
+            "glob": str,
+            "ignore_case": bool,
+        },
     },
     "run_pytest": {
         "required": {"test_path": str},
@@ -66,6 +73,26 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "search_tools": {
         "required": {"query": str},
         "optional": {"limit": int},
+    },
+    "file_outline": {
+        "required": {"file_path": str},
+        "optional": {},
+    },
+    "find_symbol": {
+        "required": {"name": str},
+        "optional": {"kind": str},
+    },
+    "find_references": {
+        "required": {"name": str},
+        "optional": {"max_results": int},
+    },
+    "read_symbol": {
+        "required": {"name": str},
+        "optional": {"file_path": str},
+    },
+    "repo_map": {
+        "required": {},
+        "optional": {"focus_files": list, "budget_tokens": int},
     },
     "project_info": {
         "required": {},
@@ -134,6 +161,29 @@ _ARG_ALIASES: dict[str, dict[str, str]] = {
         "num_lines": "limit",
         "max_lines": "limit",
     },
+    "file_outline": {
+        "path": "file_path",
+        "file": "file_path",
+    },
+    "repo_map": {
+        "files": "focus_files",
+        "focus": "focus_files",
+        "budget": "budget_tokens",
+    },
+    "read_symbol": {
+        "symbol": "name",
+        "query": "name",
+        "path": "file_path",
+        "file": "file_path",
+    },
+    "find_symbol": {
+        "symbol": "name",
+        "query": "name",
+    },
+    "find_references": {
+        "symbol": "name",
+        "query": "name",
+    },
     "search_grep": {
         "path": "target_dir",
         "dir": "target_dir",
@@ -141,6 +191,9 @@ _ARG_ALIASES: dict[str, dict[str, str]] = {
         "text": "query",
         "keyword": "query",
         "regex": "query",
+        "case_insensitive": "ignore_case",
+        "include": "glob",
+        "files": "files_only",
     },
     "write_file": {
         "path": "file_path",

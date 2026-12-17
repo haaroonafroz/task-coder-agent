@@ -61,6 +61,7 @@ from src.tools.file_ops import (
     clear_milestone_write_policy,
 )
 from src.tools.paths import set_workspace_root, get_workspace_root, reset_workspace_root
+from src.tools.code_nav import active_nav_tools
 from src.session import SessionContext, SessionManager
 from src.sandbox import activate_sandbox, deactivate_sandbox
 from src.sandbox.process_manager import format_allowed_ports_block
@@ -90,6 +91,13 @@ from src.agents.contracts import (
 from src.agents.escalation import deterministic_guard, run_escalation_triage
 from src.agents.fix_verifier import run_fix_verification
 from src.decisions import save_pending_decision
+from src.decision import (
+    activate_run as activate_decision_run,
+    deactivate_run as deactivate_decision_run,
+    decide,
+    finalize as finalize_decision,
+)
+from src.decision import context as decision_context
 from src.agents.plan_lint import lint_plan
 from src.agents.mission_summary import build_mission_summary
 from src.agents.briefs import (
@@ -501,6 +509,11 @@ class MissionsRuntime:
         telemetry_ctx = telemetry_context_from_session(session)
         self._telemetry_ctx = telemetry_ctx
 
+        decision_token = activate_decision_run(
+            session_root=session.root,
+            emitter=self._emitter,
+            external_workspace=session.workspace.kind == "external",
+        )
         with span_mission_run(
             session_id=session.phoenix_session_id or session.session_id,
             title=session.title,
@@ -531,6 +544,7 @@ class MissionsRuntime:
                 clear_milestone_write_policy()
                 deactivate_sandbox()
                 reset_workspace_root()
+                deactivate_decision_run(decision_token)
                 self._cancel_check = None
                 self._active_run_id = None
 
@@ -701,29 +715,45 @@ class MissionsRuntime:
             ):
                 deterministic_route = "mission"
 
+            route_decision_result = None
             if deterministic_route in {"auto", "hotfix"}:
-                try:
-                    triage_report = run_triage(
-                        user_request,
-                        workspace_root=session.workspace_root,
-                        session_root=session.root,
-                        model=self.model,
-                        previous_plan=previous_plan,
-                        project_profile=session.project_profile,
-                        session=telemetry_ctx,
-                        emitter=self._emitter,
+                model_report: Optional[dict[str, Any]] = None
+                if requested_route == "auto" and deterministic_route == "auto":
+                    model_report, route_decision_result = self._model_route_report(
+                        user_request, session, previous_plan, run_kind
                     )
-                except Exception as exc:
-                    print(f"  [Triage] Routing failed — mission fallback: {exc}")
-                    self._emitter.emit(
-                        "triage.failed", error=str(exc), fatal=False
-                    )
+                if model_report is not None:
+                    triage_report = model_report
+                else:
+                    try:
+                        triage_report = run_triage(
+                            user_request,
+                            workspace_root=session.workspace_root,
+                            session_root=session.root,
+                            model=self.model,
+                            previous_plan=previous_plan,
+                            project_profile=session.project_profile,
+                            session=telemetry_ctx,
+                            emitter=self._emitter,
+                        )
+                    except Exception as exc:
+                        print(f"  [Triage] Routing failed — mission fallback: {exc}")
+                        self._emitter.emit(
+                            "triage.failed", error=str(exc), fatal=False
+                        )
 
             route_decision = normalize_route_decision(
                 triage_report,
                 workspace_root=session.workspace_root,
                 requested_route=deterministic_route,
             )
+            if route_decision_result is not None:
+                finalize_decision(
+                    route_decision_result,
+                    legacy_label=(
+                        None if route_decision_result.acted else route_decision.route
+                    ),
+                )
 
         self._active_execution_route = route_decision.route
         self._emitter.emit(
@@ -1160,6 +1190,49 @@ class MissionsRuntime:
     # Focused execution routes
     # ------------------------------------------------------------------
 
+    def _model_route_report(
+        self,
+        user_request: str,
+        session: SessionContext,
+        previous_plan: dict[str, Any],
+        run_kind: str,
+    ) -> tuple[Optional[dict[str, Any]], Any]:
+        """Ask the decision model for a route. Returns (report or None, result).
+
+        The report is only returned when the model acted (active mode, allowed
+        label, above threshold). Everything else returns None so the triage LLM
+        runs unchanged.
+        """
+        if not get_settings().decision.enabled:
+            return None, None
+        milestones = previous_plan.get("milestones") or []
+        completed = sum(1 for m in milestones if m.get("status") == "completed")
+        plan_summary = (
+            f"{previous_plan.get('title', '')}: {completed}/{len(milestones)} milestones completed"
+            if milestones else "none"
+        )
+        state = decision_context.route_state(
+            request=user_request,
+            run_kind=run_kind,
+            workspace_has_files=_workspace_has_user_files(session.workspace_root),
+            previous_plan_summary=plan_summary,
+        )
+        result = decide("route", state)
+        if not result.acted:
+            return None, result
+        report = {
+            "route": result.label,
+            "confidence": "high",
+            "rationale": (
+                f"Decision model selected {result.label} "
+                f"(probability {result.gate:.2f} >= threshold)."
+            ),
+            "candidate_files": [],
+            "constraints": [],
+            "validation_intent": [],
+        }
+        return report, result
+
     def _merge_escalation_brief(
         self,
         triage_report: Optional[dict[str, Any]],
@@ -1531,6 +1604,16 @@ class MissionsRuntime:
             "error_tail:\n" + "\n".join(str(line) for line in error_tail)
             + "\n" + _infra_gap_note(error_tail)
         )
+        severities: dict[str, int] = {}
+        for finding in (review_report or {}).get("findings", []) or []:
+            if isinstance(finding, dict):
+                key = str(finding.get("severity", "unknown"))
+                severities[key] = severities.get(key, 0) + 1
+        sensitive = any(
+            marker in path
+            for path in target_files
+            for marker in ("migrations/", "api/", "setup.py", "pyproject.toml", "package.json")
+        )
         triage = run_escalation_triage(
             review_report=review_report or {},
             hotfix_packet=packet,
@@ -1540,6 +1623,20 @@ class MissionsRuntime:
             model=self.model,
             session=self._telemetry_ctx,
             emitter=self._emitter,
+            decision_state=decision_context.escalation_state(
+                origin=origin,
+                verdict=handoff.verdict,
+                retry_count=handoff.retry_count,
+                files_modified=list(handoff.files_modified),
+                target_files=list(target_files),
+                sensitive_paths_touched=sensitive,
+                error_tail=error_tail,
+                infra_gap=bool(_infra_gap_note(error_tail)),
+                finding_severities=severities,
+                verification_verdict=str(
+                    (handoff.verification or {}).get("verdict", "none")
+                ),
+            ),
         )
         decision = deterministic_guard(triage, target_files=target_files)
         self._persist_run_artifact(session, "escalation_decision", decision)
@@ -2200,6 +2297,7 @@ class MissionsRuntime:
         # Signature of the previous FAIL verdict — an identical repeat means
         # the worker is stuck, so stop burning retry cycles (see FAIL branch).
         prev_failure_sig: Optional[str] = None
+        prev_returncode: Optional[int] = None
 
         is_test = _is_test_milestone(milestone)
         set_allow_test_edits(is_test)
@@ -2241,7 +2339,7 @@ class MissionsRuntime:
         initial_discovery = self._router.search_tools(intent, top_k=3)
         curated_tools_md = initial_discovery.get("documentation", "")
         active_tools.update(initial_discovery.get("tools", []))
-        for tool_name in _CORE_WORKER_TOOLS:
+        for tool_name in _CORE_WORKER_TOOLS + tuple(sorted(active_nav_tools())):
             skill = self._router.get_skill_by_name(tool_name)
             if skill and skill not in curated_tools_md:
                 curated_tools_md = (
@@ -2355,7 +2453,40 @@ class MissionsRuntime:
                 # contract). Route it to the Orchestrator as a REPLAN instead
                 # of dead-halting the mission — replan circuit breakers bound
                 # the loop; a bare block still halts immediately.
-                if clarification.strip():
+                # Decision model (plain blocks only): replan vs blocked. Human
+                # pauses are not reachable from here; REPLAN/BLOCKED are handled
+                # by the existing circuit breakers.
+                legacy_replan = bool(clarification.strip())
+                use_replan = legacy_replan
+                blocked_decision = None
+                if worker_status == "blocked":
+                    blocked_decision = decide(
+                        "blocked_gate",
+                        decision_context.blocked_state(
+                            reason=str(reason),
+                            clarification=clarification,
+                            target_files=list(milestone.get("target_files", [])),
+                            tool_calls=int(worker_result.get("tool_calls", 0) or 0),
+                            breaker_fired=(
+                                "Repeated identical tool failure" in str(reason)
+                                or "consecutive tool calls" in str(reason)
+                            ),
+                        ),
+                    )
+                    if blocked_decision.acted:
+                        use_replan = blocked_decision.label == "replan"
+                        finalize_decision(blocked_decision, legacy_label=None)
+                    else:
+                        finalize_decision(
+                            blocked_decision,
+                            legacy_label="replan" if legacy_replan else "blocked",
+                        )
+                if use_replan:
+                    if not clarification.strip():
+                        clarification = (
+                            "No clarification supplied; the decision model judged "
+                            "the plan at fault."
+                        )
                     error_log.append(
                         f"Worker blocked with clarification request: {reason} "
                         f"| Question: {clarification} | Fix the plan so this "
@@ -2548,6 +2679,35 @@ class MissionsRuntime:
                 )
                 break
             prev_failure_sig = failure_sig
+
+            # --- Decision model: stop only on clear futility (high threshold) ---
+            rc_match = re.search(r"returncode: (-?\d+)", raw_output)
+            current_returncode = int(rc_match.group(1)) if rc_match else None
+            if retry_count + 1 < MAX_RETRY_CYCLES:
+                retry_decision = decide(
+                    "retry_gate",
+                    decision_context.retry_state(
+                        retry_number=retry_count + 1,
+                        max_retries=MAX_RETRY_CYCLES,
+                        error_summary=error_summary,
+                        files_modified=len(worker_result.get("files_modified", [])),
+                        tool_calls=int(worker_result.get("tool_calls", 0) or 0),
+                        returncode=current_returncode,
+                        previous_returncode=prev_returncode,
+                    ),
+                )
+                if retry_decision.acted and retry_decision.label == "stop":
+                    finalize_decision(retry_decision, legacy_label=None)
+                    error_log.append(
+                        "Decision model: further attempts judged futile — stopping retries early."
+                    )
+                    print(
+                        f"  [Decision] retry_gate stopped {ms_id} early "
+                        f"(p={retry_decision.gate:.2f})."
+                    )
+                    break
+                finalize_decision(retry_decision, legacy_label="retry")
+            prev_returncode = current_returncode
 
             if self._emitter:
                 self._emitter.emit(

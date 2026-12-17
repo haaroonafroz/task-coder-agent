@@ -34,6 +34,8 @@ from src.settings import get_settings
 from src.telemetry import span_llm_call, span_tool_call, TelemetryContext
 from src.tools import dispatch
 from src.tools.file_ops import get_created_files
+from src.code_index.repo_map import repo_map_for_workspace
+from src.code_index.sync import index_available
 from src.tools.tool_contracts import normalize_tool_args, validate_tool_call
 from src.tools.paths import normalize_workspace_path, get_workspace_root
 from src.events import EventEmitter
@@ -41,6 +43,7 @@ from src.run_control import RunCancelledError, ensure_not_cancelled
 from src.agents.utils import (
     parse_agent_turn,
     parse_json_from_text,
+    sanitize_context_refs,
     trim_conversation,
     target_files_exist,
     _looks_like_tool_call_attempt,
@@ -60,10 +63,11 @@ from src.sandbox.dependency_check import (
 )
 from src.agents.tool_diagnostics import (
     compact_event_args,
-    compact_tool_result,
     event_diagnostics,
     tool_failure_signature,
 )
+from src.agents.read_ledger import ReadLedger
+from src.agents.tool_feedback import render_tool_feedback
 
 # ---------------------------------------------------------------------------
 # Paths and configuration
@@ -158,6 +162,7 @@ def run_worker(
     token_budget = max_tokens or _worker_role().max_tokens
     batch_cap = rt.max_worker_batch_calls
     history_turns = rt.max_worker_history_turns
+    read_ledger = ReadLedger.from_settings(history_turns)
     autorun_max = rt.worker_contract_autorun_max
     same_fail = rt.max_same_tool_failures
     consec_fail = rt.max_consecutive_tool_failures
@@ -197,9 +202,25 @@ def run_worker(
         if memory_constraints.strip():
             print("    [Worker] Injecting memory constraints from prior failures.")
 
+        prefetch_md = ""
+        ctx_settings = get_settings().runtime.context
+        if ctx_settings.context_refs_prefetch and ms.get("context_refs"):
+            prefetch_md, prefetched, prefetched_chars = _prefetch_context_refs(
+                ms["context_refs"], read_ledger, ctx_settings.context_refs_prefetch_max_chars,
+            )
+            if emitter:
+                emitter.emit(
+                    "worker.context_refs",
+                    milestone_id=ms_id,
+                    count=len(ms["context_refs"]),
+                    prefetched=prefetched,
+                    prefetched_chars=prefetched_chars,
+                )
+
         user_turn = (
-            f"{_workspace_context_block(target_files)}\n"
+            f"{_workspace_context_block(target_files, ms.get('context_refs'))}\n"
             f"{_worker_milestone_brief(ms)}\n"
+            f"{prefetch_md}"
             f"## Current Mission\n{plan.get('title', '')}\n\n"
             f"{_user_preferences_block(plan)}"
             f"## Milestone to Implement\n"
@@ -469,10 +490,7 @@ def run_worker(
             if contract_error:
                 tool_result = contract_error
                 tool_call_count += 1
-                batch_results.append(
-                    f"Tool result for `{tool_name}`:\n```json\n"
-                    f"{compact_tool_result(tool_result)}\n```"
-                )
+                batch_results.append(render_tool_feedback(tool_name, tool_result))
                 if emitter:
                     emitter.emit(
                         "tool.result",
@@ -548,6 +566,8 @@ def run_worker(
             else:
                 with span_tool_call(tool_name, ms_id, session=session):
                     tool_result = dispatch(tool_name, tool_args)
+            if tool_name in ("read_file", "read_symbol"):
+                tool_result = read_ledger.observe(tool_args, tool_result, len(conversation))
 
             if tool_name == "serve_app":
                 action = str(tool_args.get("action", "start")).lower().strip()
@@ -587,12 +607,8 @@ def run_worker(
                 total_ui_inspect_calls += 1
                 ui_calls_since_write += 1
 
-            result_text = compact_tool_result(tool_result)
-            hint = tool_result.get("hint")
-            if isinstance(hint, str) and hint.strip():
-                result_text += f"\n\nHint: {hint.strip()}"
             batch_results.append(
-                f"Tool result for `{tool_name}`:\n```json\n{result_text}\n```"
+                render_tool_feedback(tool_name, tool_result, hint=tool_result.get("hint"))
             )
 
             handoff_failure = (
@@ -673,6 +689,7 @@ def run_worker(
 
         conversation.append({"role": "assistant", "content": raw})
         conversation.append({"role": "user", "content": next_msg})
+        read_ledger.commit(len(conversation) - 1)
 
         if breaker_reason:
             if emitter:
@@ -878,12 +895,51 @@ def _normalize_milestone_for_worker(milestone: dict) -> dict:
         for item in milestone.get("acceptance_criteria", [])
         if str(item).strip()
     ]
+    ctx = get_settings().runtime.context
+    ms["context_refs"] = (
+        sanitize_context_refs(milestone.get("context_refs"), get_workspace_root())
+        if ctx.context_refs_enabled else []
+    )
     return ms
 
 
-def _workspace_context_block(target_files: list[str] | None = None) -> str:
+def _prefetch_context_refs(
+    refs: list[dict[str, Any]],
+    ledger: ReadLedger,
+    budget_chars: int,
+) -> tuple[str, int, int]:
+    """Read the pointed-at ranges now. Returns (markdown, count, chars)."""
+    blocks: list[str] = []
+    used = 0
+    for ref in refs:
+        result = dispatch("read_file", {
+            "file_path": ref["path"],
+            "offset": ref["start"],
+            "limit": ref["end"] - ref["start"] + 1,
+        })
+        if not result.get("success"):
+            continue
+        block = render_tool_feedback("read_file", result)
+        if used + len(block) > budget_chars:
+            break
+        blocks.append(block)
+        used += len(block)
+        ledger.record_visible(result, 0)
+    if not blocks:
+        return "", 0, 0
+    body = "\n".join(blocks)
+    return f"### Prefetched code (current contents)\n{body}\n\n", len(blocks), used
+
+
+def _workspace_context_block(
+    target_files: list[str] | None = None,
+    context_refs: list[dict[str, Any]] | None = None,
+) -> str:
     """Build the workspace context header injected into every worker turn."""
-    tree_result = dispatch("list_directory", {"target_dir": "."})
+    root = get_workspace_root()
+    index_on = index_available(root)
+    tree_args = {"target_dir": ".", "max_depth": 2} if index_on else {"target_dir": "."}
+    tree_result = dispatch("list_directory", tree_args)
     tree = (
         tree_result.get("tree", "(empty)")
         if tree_result.get("success")
@@ -897,13 +953,28 @@ def _workspace_context_block(target_files: list[str] | None = None) -> str:
             + "\n- Other files/dirs in the tree are context only — the harness "
               "REJECTS writes to files not listed above.\n"
         )
+    repo_md = ""
+    if index_on:
+        focus = list(target_files or []) + [
+            str(ref.get("path", "")) for ref in (context_refs or []) if isinstance(ref, dict)
+        ]
+        repo = repo_map_for_workspace(
+            root,
+            focus_files=sorted({path for path in focus if path}),
+            focus_names=[],
+            budget_tokens=get_settings().runtime.context.repo_map_tokens_worker,
+        )
+        if repo is not None and repo.text:
+            print(f"  [CodeIndex] repo map {len(repo.text)} chars, {repo.files} files, {repo.elapsed_ms:.0f} ms")
+            repo_md = f"### Repo map (ranked)\n```\n{repo.text}\n```\n"
     return (
         "## Workspace Context\n"
-        f"- Project root (your cwd): `{get_workspace_root()}`\n"
+        f"- Project root (your cwd): `{root}`\n"
         "- All tool paths are relative to this directory.\n"
         "- Do NOT prefix paths with `workspace/`.\n"
         f"{targets_note}\n"
         f"### Current directory tree\n```\n{tree}\n```\n"
+        f"{repo_md}"
     )
 
 
@@ -938,9 +1009,25 @@ def _worker_milestone_brief(ms: dict) -> str:
             "Write the tests, then signal complete.\n"
         )
 
+    refs_md = ""
+    refs = ms.get("context_refs") or []
+    if refs:
+        pointers = "\n".join(
+            f"- `{ref['path']}` L{ref['start']}-{ref['end']}"
+            + (f" ({ref['symbol']})" if ref.get("symbol") else "")
+            + (f": {ref['why']}" if ref.get("why") else "")
+            for ref in refs
+        )
+        refs_md = (
+            "### Code located during planning\n"
+            f"{pointers}\n"
+            "Read these ranges with read_file offset/limit instead of searching for them again.\n\n"
+        )
+
     return (
         "## REQUIRED deliverables (must all exist before complete)\n"
         f"{targets_md}\n\n"
+        f"{refs_md}"
         "## Acceptance criteria (the Validator will compile the checks)\n"
         + "\n".join(f"- {item}" for item in ms.get("acceptance_criteria", []))
         + "\n\n"

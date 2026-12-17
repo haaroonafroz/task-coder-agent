@@ -13,6 +13,7 @@ from src.tools.file_ops import read_file, write_file, patch_file, list_directory
 from src.tools.git_ops import git_commit, git_diff, view_git_log
 from src.tools.system_ops import run_pytest, run_linter, install_dependency, search_grep, run_shellscript, uninstall_dependency
 from src.tools.capabilities import probe_dependency, project_info, run_checks
+from src.tools.code_nav import file_outline, find_references, find_symbol, read_symbol, repo_map
 from src.tools.ui import inspect_ui, serve_app
 from src.tools.paths import normalize_shell_command, normalize_workspace_path
 
@@ -38,6 +39,11 @@ _TOOLS: dict[str, Callable[..., dict[str, Any]]] = {
     "run_checks":         lambda args: run_checks(**args),
     "serve_app":          lambda args: serve_app(**args),
     "inspect_ui":         lambda args: inspect_ui(**args),
+    "file_outline":       lambda args: file_outline(**args),
+    "find_symbol":        lambda args: find_symbol(**args),
+    "find_references":    lambda args: find_references(**args),
+    "read_symbol":        lambda args: read_symbol(**args),
+    "repo_map":           lambda args: repo_map(**args),
 }
 
 AVAILABLE_TOOLS = list(_TOOLS.keys())
@@ -80,8 +86,24 @@ def dispatch(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
             "error": f"Unknown tool '{tool_name}'. Available: {AVAILABLE_TOOLS}",
         }
     try:
-        return fn(_normalize_tool_args(tool_name, args))
+        result = fn(_normalize_tool_args(tool_name, args))
     except TypeError as exc:
         return {"success": False, "error": f"Bad arguments for '{tool_name}': {exc}"}
     except Exception as exc:
         return {"success": False, "error": f"Tool '{tool_name}' raised: {exc}"}
+    if tool_name in ("write_file", "patch_file") and result.get("success"):
+        _refresh_code_index(args)
+    return result
+
+
+def _refresh_code_index(args: dict[str, Any]) -> None:
+    """Re-parse the written file, but only when an index already exists. Never builds one."""
+    try:
+        from src.code_index.sync import reindex_file
+        from src.tools.paths import get_workspace_root, normalize_workspace_path
+
+        rel = normalize_workspace_path(str(args.get("file_path", "")))
+        if rel:
+            reindex_file(get_workspace_root(), rel)
+    except Exception:
+        pass  # indexing is an optimisation; a write must never fail because of it

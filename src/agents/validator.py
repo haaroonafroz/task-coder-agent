@@ -47,6 +47,8 @@ from src.agents.test_scaffold_validator import (
 from src.agents.llm_stream_events import stream_context_for
 from src.agents.ui_validation import run_ui_smoke_contract
 from src.agents.validation_compiler import compile_validation_contract
+from src.decision import decide, finalize as finalize_decision
+from src.decision import context as decision_context
 
 # ---------------------------------------------------------------------------
 # Paths and configuration
@@ -331,6 +333,37 @@ def run_validator(
 
     # --- LLM verdict for non-zero exit or commandless milestones -------------
     diff_block = _bounded_workspace_diff()
+
+    # --- Decision model: confirm a plain implementation failure (FAIL only) ---
+    decision = decide(
+        "validator_verdict",
+        decision_context.validator_state(
+            milestone_id=ms_id,
+            title=str(milestone.get("title", "")),
+            contract_type=str(contract.get("type", "")),
+            command=command,
+            returncode=returncode,
+            retry=retry_count,
+            max_retries=MAX_RETRY_CYCLES,
+            output=contract_output,
+            diff_text=diff_block,
+        ),
+    )
+    if decision.acted:
+        finalize_decision(decision, legacy_label=None)
+        model_fail = {
+            "verdict": "FAIL",
+            "milestone_id": ms_id,
+            "errors": [
+                f"Contract command failed (returncode {returncode}); the decision "
+                "model classified this as an implementation defect within scope."
+            ],
+            "validation_details": "Decision model: FAIL. LLM validator skipped.",
+            "fix_guidance": "",
+        }
+        _emit_validation_finished(emitter, ms_id, model_fail, "decision_model")
+        return _with_failure_context(model_fail)
+
     prompt = (
         f"{_VALIDATOR_MD}\n\n"
         f"---\n\n"
@@ -382,6 +415,7 @@ def run_validator(
                 "milestone_id": ms_id,
                 "validation_details": "Contract command exited 0.",
             }
+            finalize_decision(decision, legacy_label="PASS")
             _emit_validation_finished(emitter, ms_id, unparseable_pass, "unparseable_contract_ok")
             return unparseable_pass
         unparseable_fail = {
@@ -390,6 +424,7 @@ def run_validator(
             "errors": ["Could not parse validator response."],
             "fix_guidance": result.text[:500],
         }
+        finalize_decision(decision, legacy_label="FAIL")
         _emit_validation_finished(emitter, ms_id, unparseable_fail, "unparseable")
         return _with_failure_context(unparseable_fail)
 
@@ -402,6 +437,7 @@ def run_validator(
         parsed["verdict"] = "PASS"
         parsed.setdefault("validation_details", "Contract command exited 0.")
 
+    finalize_decision(decision, legacy_label=str(parsed.get("verdict", "")))
     _emit_validation_finished(emitter, ms_id, parsed, "llm")
 
     return _with_failure_context(parsed)

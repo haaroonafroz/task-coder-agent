@@ -8,16 +8,19 @@ command policy, session jail, scrubbed env, process groups, optional bwrap.
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
+from src.settings import get_settings
 from src.sandbox.commands import canonicalize_shell_script
 from src.sandbox.context import get_sandbox_context
 from src.sandbox.env import resolve_python
 from src.sandbox.executor import get_executor
 from src.sandbox.policy import NetworkMode, ShellProfile
+from src.tools.file_ops import _SKIP_TREE_DIRS
 from src.tools.paths import (
     get_workspace_root,
     is_sensitive_workspace_path,
@@ -300,28 +303,241 @@ def uninstall_dependency(package_name: str) -> dict[str, Any]:
 # search_grep
 # ---------------------------------------------------------------------------
 
+_GREP_MAX_ROWS_PER_FILE = 50  # rg --max-count is per file; totals are capped below
+_GREP_MAX_COLUMNS = 500  # longer lines are dropped by rg before they reach the model
+_GREP_LEGACY_MAX_RESULTS = 200  # default used when text_tool_results is off
+
+
+def _grep_relpath(raw: str, ws_root: Path, cache: dict[str, Optional[str]]) -> Optional[str]:
+    """Workspace-relative path for a search hit, or None when it must be hidden."""
+    if raw in cache:
+        return cache[raw]
+    rel: Optional[str] = None
+    abs_file = ws_root / raw
+    if not is_sensitive_workspace_path(abs_file):
+        try:
+            rel = str(abs_file.resolve().relative_to(ws_root))
+        except ValueError:
+            rel = None
+    cache[raw] = rel
+    return rel
+
+
+def _grep_from_rg(
+    stdout: str,
+    ws_root: Path,
+    *,
+    cap: int,
+    context: int,
+    files_only: bool,
+) -> dict[str, Any]:
+    """Parse ``rg --json`` (or ``--count-matches``) output into the tool result shape."""
+    cache: dict[str, Optional[str]] = {}
+    matches: list[dict[str, str]] = []
+    context_lines: dict[str, dict[str, str]] = {}
+    files_with_match: set[str] = set()
+    matched_lines = 0
+    summary: Optional[dict[str, Any]] = None
+    files: list[dict[str, Any]] = []
+
+    for line in stdout.splitlines():
+        if files_only:
+            raw, sep, count_text = line.rpartition(":")
+            if not sep or not count_text.strip().isdigit():
+                continue
+            rel = _grep_relpath(raw, ws_root, cache)
+            if rel is not None:
+                files.append({"file": rel, "count": int(count_text)})
+            continue
+
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        kind = event.get("type")
+        data = event.get("data") or {}
+        if kind == "summary":
+            summary = data.get("stats") or {}
+            continue
+        if kind not in ("match", "context"):
+            continue
+        raw = (data.get("path") or {}).get("text")
+        text = (data.get("lines") or {}).get("text")
+        number = data.get("line_number")
+        if raw is None or text is None or number is None:
+            continue
+        rel = _grep_relpath(str(raw), ws_root, cache)
+        if rel is None:
+            continue
+        text = str(text).rstrip("\n")
+        if kind == "match":
+            matched_lines += 1
+            files_with_match.add(rel)
+            if len(matches) < cap:
+                matches.append({"file": rel, "line_no": str(number), "text": text})
+        elif context:
+            context_lines.setdefault(rel, {})[str(number)] = text
+
+    if files_only:
+        total_matches = sum(item["count"] for item in files)
+        total_files = len(files)
+        shown = files[:cap]
+        return {
+            "success": True,
+            "matches": [],
+            "files": shown,
+            "match_count": len(shown),
+            "total_matches": total_matches,
+            "total_files": total_files,
+            "truncated": total_files > len(shown),
+        }
+
+    total_matches = int((summary or {}).get("matched_lines", matched_lines) or matched_lines)
+    total_files = int((summary or {}).get("searches_with_match", len(files_with_match)) or len(files_with_match))
+    result: dict[str, Any] = {
+        "success": True,
+        "matches": matches,
+        "match_count": len(matches),
+        "total_matches": total_matches,
+        "total_files": total_files,
+        "truncated": total_matches > len(matches),
+    }
+    if context:
+        shown_files = {m["file"] for m in matches}
+        result["context_lines"] = {f: lines for f, lines in context_lines.items() if f in shown_files}
+    return result
+
+
+def _iter_search_files(target: Path, ws_root: Path, glob: Optional[str]):
+    """Yield (absolute path, workspace-relative path) for searchable files under target."""
+    import os
+    from fnmatch import fnmatch
+
+    for dirpath, dirnames, filenames in os.walk(target):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_TREE_DIRS)
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if is_sensitive_workspace_path(path) or not path.is_file():
+                continue
+            try:
+                rel = str(path.resolve().relative_to(ws_root))
+            except ValueError:
+                continue
+            if glob and not (fnmatch(name, glob) or fnmatch(rel, glob)):
+                continue
+            yield path, rel
+
+
+def _grep_python(
+    query: str,
+    target: Path,
+    ws_root: Path,
+    *,
+    cap: int,
+    context: int,
+    files_only: bool,
+    glob: Optional[str],
+    ignore_case: bool,
+) -> dict[str, Any]:
+    try:
+        pattern = re.compile(query, re.IGNORECASE if ignore_case else 0)
+    except re.error as exc:
+        return {"success": False, "matches": [], "match_count": 0, "error": f"Invalid regex: {exc}"}
+
+    matches: list[dict[str, str]] = []
+    context_lines: dict[str, dict[str, str]] = {}
+    files: list[dict[str, Any]] = []
+    total_matches = 0
+    total_files = 0
+    for path, rel in _iter_search_files(target, ws_root, glob):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        hits = [idx for idx, text in enumerate(lines) if pattern.search(text)]
+        if not hits:
+            continue
+        total_files += 1
+        total_matches += len(hits)
+        if files_only:
+            files.append({"file": rel, "count": len(hits)})
+            continue
+        for idx in hits:
+            if len(matches) < cap:
+                matches.append({"file": rel, "line_no": str(idx + 1), "text": lines[idx]})
+        if context:
+            hit_set = set(hits)
+            numbered = context_lines.setdefault(rel, {})
+            for idx in hits:
+                for j in range(max(0, idx - context), min(len(lines), idx + context + 1)):
+                    if j not in hit_set:
+                        numbered[str(j + 1)] = lines[j]
+
+    if files_only:
+        shown = files[:cap]
+        return {
+            "success": True,
+            "matches": [],
+            "files": shown,
+            "match_count": len(shown),
+            "total_matches": total_matches,
+            "total_files": total_files,
+            "truncated": total_files > len(shown),
+        }
+    result: dict[str, Any] = {
+        "success": True,
+        "matches": matches,
+        "match_count": len(matches),
+        "total_matches": total_matches,
+        "total_files": total_files,
+        "truncated": total_matches > len(matches),
+    }
+    if context:
+        shown_files = {m["file"] for m in matches}
+        result["context_lines"] = {f: lines for f, lines in context_lines.items() if f in shown_files}
+    return result
+
+
 def search_grep(
     query: str,
     target_dir: str = ".",
-    max_results: int = 200,
+    max_results: Optional[int] = None,
+    context: int = 0,
+    files_only: bool = False,
+    glob: Optional[str] = None,
+    ignore_case: bool = False,
 ) -> dict[str, Any]:
     """
-    Regex search across all files in target_dir using Python's re module.
-
-    Falls back to ripgrep (rg) via sandbox executor if available.
+    Regex search under target_dir (ripgrep, with a Python fallback).
 
     Args:
-        query:      Python regex pattern.
+        query:       Regex pattern. A leading "-" is treated as part of the pattern.
         target_dir:  Directory relative to workspace/ (default: workspace root).
-        max_results: Hard ceiling on returned matches.
+        max_results: Cap on returned matches (or files with files_only). Defaults to
+                     runtime.context.grep_default_max_results.
+        context:     Lines of context around each match, 0-3.
+        files_only:  Return per-file match counts instead of matching lines.
+        glob:        Only search files whose name or relative path matches, e.g. "*.py".
+        ignore_case: Case-insensitive matching.
 
     Returns:
-        {"success": bool, "matches": [{"file", "line_no", "text"}], "match_count": int, "cwd": str}
+        {"success": True, "matches": [{"file", "line_no", "text"}], "match_count": int,
+         "total_matches": int, "total_files": int, "truncated": bool, "query": str, "cwd": str}
+        plus "context_lines" when context > 0, and "files" when files_only.
+        {"success": False, "matches": [], "match_count": 0, "error": "<message>"}
     """
+    ctx = get_settings().runtime.context
+    if max_results is None:
+        cap = _GREP_LEGACY_MAX_RESULTS if not ctx.text_tool_results else ctx.grep_default_max_results
+    else:
+        cap = max_results
+    cap = min(500, max(1, int(cap)))
+    context = min(3, max(0, int(context or 0)))
+
     try:
         target = resolve_workspace_path(target_dir or ".")
     except ValueError as exc:
-        return {"success": False, "matches": [], "match_count": 0, "error": str(exc)}
+        return {"success": False, "matches": [], "match_count": 0, "error": str(exc), "query": query}
 
     if is_sensitive_workspace_path(target):
         return {
@@ -329,6 +545,7 @@ def search_grep(
             "matches": [],
             "match_count": 0,
             "error": "SENSITIVE FILE DENIED: this path is not agent-accessible.",
+            "query": query,
         }
     if not target.exists():
         return {
@@ -336,84 +553,50 @@ def search_grep(
             "matches": [],
             "match_count": 0,
             "error": f"Directory not found: {normalize_workspace_path(target_dir)}",
+            "query": query,
         }
 
-    max_results = min(500, max(1, int(max_results)))
     ws_root = get_workspace_root().resolve()
+    argv = ["rg", "--no-messages"]
+    if files_only:
+        argv += ["--count-matches", "--with-filename"]
+    else:
+        argv += [
+            "--json",
+            "--max-count", str(_GREP_MAX_ROWS_PER_FILE),
+            "--max-columns", str(_GREP_MAX_COLUMNS),
+        ]
+        if context:
+            argv += ["-C", str(context)]
+    if ignore_case:
+        argv.append("--ignore-case")
+    if glob:
+        argv += ["--glob", str(glob)]
+    argv += ["--", query, str(target.relative_to(ws_root))]
 
-    rg_result = _run_argv(
-        [
-            "rg",
-            "--line-number",
-            "--no-heading",
-            "--max-count",
-            str(max_results),
-            query,
-            str(target.relative_to(ws_root)),
-        ],
-        cwd=ws_root,
-        timeout=30,
-    )
+    rg_result = _run_argv(argv, cwd=ws_root, timeout=30)
     if rg_result["returncode"] in (0, 1):
-        matches = []
-        for line in rg_result["stdout"].splitlines():
-            parts = line.split(":", 2)
-            if len(parts) >= 3:
-                abs_file = ws_root / parts[0]
-                if is_sensitive_workspace_path(abs_file):
-                    continue
-                try:
-                    rel_file = str(abs_file.resolve().relative_to(ws_root))
-                except ValueError:
-                    rel_file = parts[0]
-                matches.append({"file": rel_file, "line_no": parts[1], "text": parts[2]})
-            elif len(parts) == 2:
-                if is_sensitive_workspace_path(ws_root / parts[0]):
-                    continue
-                matches.append({"file": parts[0], "line_no": parts[1], "text": ""})
-            if len(matches) >= max_results:
-                break
-        return {
-            "success": True,
-            "matches": matches,
-            "match_count": len(matches),
-            "cwd": str(ws_root),
-        }
-
-    try:
-        pattern = re.compile(query)
-    except re.error as exc:
-        return {"success": False, "matches": [], "match_count": 0, "error": f"Invalid regex: {exc}"}
-
-    matches = []
-    for filepath in target.rglob("*"):
-        if not filepath.is_file():
-            continue
-        if is_sensitive_workspace_path(filepath):
-            continue
-        try:
-            for line_no, line in enumerate(
-                filepath.read_text(encoding="utf-8", errors="replace").splitlines(), 1
-            ):
-                if pattern.search(line):
-                    matches.append({
-                        "file": str(filepath.resolve().relative_to(ws_root)),
-                        "line_no": str(line_no),
-                        "text": line,
-                    })
-                    if len(matches) >= max_results:
-                        break
-            if len(matches) >= max_results:
-                break
-        except Exception:
-            continue
-
-    return {
-        "success": True,
-        "matches": matches,
-        "match_count": len(matches),
-        "cwd": str(ws_root),
-    }
+        result = _grep_from_rg(
+            rg_result.get("stdout", "") or "",
+            ws_root,
+            cap=cap,
+            context=context,
+            files_only=files_only,
+        )
+    else:
+        result = _grep_python(
+            query,
+            target,
+            ws_root,
+            cap=cap,
+            context=context,
+            files_only=files_only,
+            glob=glob,
+            ignore_case=ignore_case,
+        )
+    result.setdefault("query", query)
+    result["cwd"] = str(ws_root)
+    return result
 
 
 # ---------------------------------------------------------------------------

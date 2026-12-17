@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from src.agents.contracts import normalize_fix_verification
+from src.decision import decide, finalize as finalize_decision
+from src.decision import context as decision_context
 from src.agents.llm_stream_events import stream_context_for
 from src.agents.utils import parse_json_from_text
 from src.events import EventEmitter
@@ -106,6 +108,43 @@ def run_fix_verification(
     deterministic = _deterministic_checks(target_files)
     diff = _bounded_diff()
     criteria = _fix_criteria(review_report, hotfix_packet)
+
+    # --- Decision model: deterministic-evidence verdicts (NEEDS_REWORK/UNVERIFIED)
+    decision = decide(
+        "fix_verify",
+        decision_context.fix_verify_state(
+            criteria=criteria,
+            target_files=target_files,
+            files_modified=list((hotfix_handoff or {}).get("files_modified", [])),
+            checks=deterministic.get("checks", []),
+            diff_text=diff,
+        ),
+    )
+    if decision.acted:
+        finalize_decision(decision, legacy_label=None)
+        failed = [c for c in deterministic.get("checks", []) if not c.get("success")]
+        model_verdict = normalize_fix_verification({
+            "verdict": decision.label,
+            "summary": (
+                f"Decision model: {decision.label}"
+                + (f" ({len(failed)} deterministic check(s) failed)." if failed else ".")
+            ),
+            "fix_guidance": str(failed[0].get("stderr", "")).strip()[:500] if failed else "",
+            "missing_checks": (
+                ["decision model: no tests or toolchain available to prove the fix"]
+                if decision.label == "UNVERIFIED" else []
+            ),
+        }).to_dict()
+        model_verdict["deterministic_checks"] = deterministic
+        if emitter:
+            emitter.emit(
+                "verify_hotfix.completed",
+                milestone_id=packet_id,
+                verdict=model_verdict.get("verdict"),
+                summary=str(model_verdict.get("summary", ""))[:500],
+            )
+        return model_verdict
+
     prompt = (
         f"{_FIX_VERIFIER_MD}\n\n---\n\n"
         f"## Fix criteria\n" + "".join(f"- {c}\n" for c in criteria[:12])
@@ -135,6 +174,7 @@ def run_fix_verification(
         verdict = normalize_fix_verification(None).to_dict()
         verdict["summary"] = f"Verifier LLM failed ({exc}); treating as unverified."
         verdict["missing_checks"] = ["verifier LLM unavailable"]
+    finalize_decision(decision, legacy_label=str(verdict.get("verdict", "")))
     verdict["deterministic_checks"] = deterministic
     if emitter:
         emitter.emit(
