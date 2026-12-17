@@ -109,21 +109,24 @@ def test_prefetch_reads_ranges_and_marks_visible(ws, monkeypatch) -> None:
     context = get_settings().runtime.context
     monkeypatch.setattr(context, "text_tool_results", True)
     refs = [{"path": "src/routes.py", "start": 3, "end": 5, "symbol": "", "why": ""}]
-    ledger = ReadLedger(max_turns=16)
-    markdown, count, chars = _prefetch_context_refs(refs, ledger, budget_chars=4000)
+    ledger = ReadLedger()
+    brief = {"role": "user", "content": ""}
+    markdown, count, chars = _prefetch_context_refs(refs, ledger, brief, budget_chars=4000)
+    brief["content"] = markdown
     assert count == 1
     assert "line_3 = 3" in markdown and "line_5 = 5" in markdown
     assert chars > 0
     # The prefetched content sits in the first message, so a later identical read is a hit.
     from src.tools import dispatch
 
-    again = ledger.observe({}, dispatch("read_file", {"file_path": "src/routes.py", "offset": 3, "limit": 3}), 50)
+    read = dispatch("read_file", {"file_path": "src/routes.py", "offset": 3, "limit": 3})
+    again = ledger.observe(read, [brief, {"role": "assistant"}, {"role": "user"}])
     assert again.get("unchanged") is True
 
 
 def test_rejected_prefetch_does_not_authorize_rewrite(ws) -> None:
     refs = [{"path": "src/routes.py", "start": 1, "end": 100}]
-    assert _prefetch_context_refs(refs, ReadLedger(16), budget_chars=100) == ("", 0, 0)
+    assert _prefetch_context_refs(refs, ReadLedger(), {"role": "user"}, budget_chars=100) == ("", 0, 0)
 
     denied = file_ops.write_file("src/routes.py", "replacement\n")
     assert not denied["success"] and "REWRITE REJECTED" in denied["error"]
@@ -138,7 +141,7 @@ def test_only_accepted_prefetch_authorizes_rewrite(ws) -> None:
         {"path": "src/routes.py", "start": 1, "end": 20},
         {"path": "src/other.py", "start": 1, "end": 30},
     ]
-    markdown, count, _ = _prefetch_context_refs(refs, ReadLedger(16), budget_chars=600)
+    markdown, count, _ = _prefetch_context_refs(refs, ReadLedger(), {"role": "user"}, budget_chars=600)
     assert count == 1
     assert "line_3 = 3" in markdown and "other = 42" not in markdown
     assert file_ops.write_file("src/routes.py", "replacement\n")["success"]
@@ -152,7 +155,7 @@ def test_only_accepted_prefetch_authorizes_rewrite(ws) -> None:
 
 def test_prefetch_past_end_of_file_does_not_authorize_rewrite(ws) -> None:
     refs = [{"path": "src/routes.py", "start": 201, "end": 220}]
-    _prefetch_context_refs(refs, ReadLedger(16), budget_chars=4000)
+    _prefetch_context_refs(refs, ReadLedger(), {"role": "user"}, budget_chars=4000)
     denied = file_ops.write_file("src/routes.py", "replacement\n")
     assert not denied["success"] and "REWRITE REJECTED" in denied["error"]
 
@@ -165,7 +168,7 @@ def test_prefetch_without_rendered_source_does_not_authorize_rewrite(
     monkeypatch.setattr(context, "text_tool_results", text_results)
     monkeypatch.setattr(context, "tool_result_max_chars", 16)
     refs = [{"path": "src/routes.py", "start": 1, "end": 1}]
-    assert _prefetch_context_refs(refs, ReadLedger(16), budget_chars=4000) == ("", 0, 0)
+    assert _prefetch_context_refs(refs, ReadLedger(), {"role": "user"}, budget_chars=4000) == ("", 0, 0)
 
     denied = file_ops.write_file("src/routes.py", "replacement\n")
     assert not denied["success"] and "REWRITE REJECTED" in denied["error"]

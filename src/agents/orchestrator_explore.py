@@ -12,7 +12,7 @@ from typing import Any, Optional
 from src.agents.tool_diagnostics import compact_event_args, event_diagnostics
 from src.agents.read_ledger import ReadLedger
 from src.agents.tool_feedback import render_tool_feedback
-from src.agents.utils import parse_agent_turn, validate_plan_payload, trim_conversation
+from src.agents.utils import begin_tool_exchange, parse_agent_turn, validate_plan_payload, trim_conversation
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
 from src.settings import get_settings
@@ -276,12 +276,13 @@ def run_orchestration_explore(
     )
 
     conversation: list[dict[str, Any]] = [{"role": "user", "content": user_turn}]
-    read_ledger = ReadLedger.from_settings(16)
+    history_turns = 16
+    read_ledger = ReadLedger.from_settings()
     tool_call_count = 0
     non_json_retries = 0
 
     while tool_call_count < budget:
-        messages = trim_conversation(conversation, max_turns=16)
+        messages = trim_conversation(conversation, max_turns=history_turns)
         span_model = span_model_name(model, "orchestrator")
         with span_llm_call("orchestrator", "explore", span_model, session=session):
             llm_result = call_llm(
@@ -350,6 +351,7 @@ def run_orchestration_explore(
             conversation.append({"role": "user", "content": call_error})
             continue
 
+        window = begin_tool_exchange(conversation, raw, history_turns)
         batch_results: list[str] = []
         for call in calls:
             tool_name = str(call.get("tool", "") or "")
@@ -389,7 +391,7 @@ def run_orchestration_explore(
             with span_tool_call(tool_name, "orchestrator_explore", session=session):
                 tool_result = dispatch(tool_name, tool_args)
             if tool_name in ("read_file", "read_symbol"):
-                tool_result = read_ledger.observe(tool_args, tool_result, len(conversation))
+                tool_result = read_ledger.observe(tool_result, window)
             tool_call_count += 1
             duration_ms = (time.perf_counter() - started) * 1000.0
 
@@ -409,9 +411,7 @@ def run_orchestration_explore(
         feedback = "\n\n".join(batch_results)
         if call_note:
             feedback = f"{call_note}\n\n{feedback}"
-        conversation.append({"role": "assistant", "content": raw})
-        conversation.append({"role": "user", "content": feedback})
-        read_ledger.commit(len(conversation) - 1)
+        window[-1]["content"] = feedback
 
     raise RuntimeError(
         f"Orchestrator exploration exhausted budget ({budget} tool calls) "

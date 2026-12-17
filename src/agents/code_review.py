@@ -14,7 +14,7 @@ from src.agents.orchestrator_explore import build_workspace_orientation
 from src.agents.tool_diagnostics import compact_event_args, event_diagnostics
 from src.agents.read_ledger import ReadLedger
 from src.agents.tool_feedback import render_tool_feedback
-from src.agents.utils import parse_agent_turn, trim_conversation
+from src.agents.utils import begin_tool_exchange, parse_agent_turn, trim_conversation
 from src.tools.code_nav import active_nav_tools, code_nav_tools_md
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
@@ -109,7 +109,8 @@ def run_code_review(
         '{"action":"review","report":{...}}.'
     )
     conversation: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
-    read_ledger = ReadLedger.from_settings(16)
+    history_turns = 16
+    read_ledger = ReadLedger.from_settings()
     tool_calls = 0
     invalid_json = 0
 
@@ -121,7 +122,7 @@ def run_code_review(
         span_model = span_model_name(model, "reviewer")
         with span_llm_call("reviewer", phase, span_model, session=session):
             result = call_llm(
-                messages=trim_conversation(conversation, max_turns=16),
+                messages=trim_conversation(conversation, max_turns=history_turns),
                 model=model,
                 max_tokens=review_tokens,
                 system_prompt=_CODE_REVIEW_MD,
@@ -182,6 +183,7 @@ def run_code_review(
             ])
             continue
 
+        window = begin_tool_exchange(conversation, raw, history_turns)
         outputs: list[str] = []
         for call in calls:
             tool_name = str(call.get("tool", "") or "")
@@ -219,7 +221,7 @@ def run_code_review(
                         tool_result = dispatch(tool_name, args)
                     duration_ms = (time.perf_counter() - started) * 1000.0
                     if tool_name in ("read_file", "read_symbol"):
-                        tool_result = read_ledger.observe(args, tool_result, len(conversation))
+                        tool_result = read_ledger.observe(tool_result, window)
             tool_calls += 1
             if emitter:
                 emitter.emit(
@@ -238,16 +240,7 @@ def run_code_review(
         feedback = "\n\n".join(outputs)
         if note:
             feedback = f"{note}\n\n{feedback}"
-        conversation.extend([
-            {"role": "assistant", "content": raw},
-            {
-                "role": "user",
-                "content": (
-                    f"{feedback}\n\nContinue reviewing or emit the final review report."
-                ),
-            },
-        ])
-        read_ledger.commit(len(conversation) - 1)
+        window[-1]["content"] = f"{feedback}\n\nContinue reviewing or emit the final review report."
 
     raise RuntimeError(
         f"Code Review exhausted {review_budget} read-only tool calls "

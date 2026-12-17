@@ -22,7 +22,7 @@ from src.agents.llm_stream_events import stream_context_for
 from src.agents.tool_diagnostics import compact_event_args, event_diagnostics, redact_text
 from src.agents.read_ledger import ReadLedger
 from src.agents.tool_feedback import render_tool_feedback
-from src.agents.utils import parse_agent_turn, trim_conversation
+from src.agents.utils import begin_tool_exchange, parse_agent_turn, trim_conversation
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
 from src.run_control import ensure_not_cancelled
@@ -224,7 +224,8 @@ def run_ask(
         recent_messages=recent_messages,
     )
     conversation: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
-    read_ledger = ReadLedger.from_settings(16)
+    history_turns = 16
+    read_ledger = ReadLedger.from_settings()
 
     tool_calls = 0
     invalid_json = 0
@@ -233,7 +234,7 @@ def run_ask(
         span_model = span_model_name(model, "ask")
         with span_llm_call("ask", "reply" if tool_calls == 0 else "tool", span_model, session=telemetry):
             result = call_llm(
-                messages=trim_conversation(conversation, max_turns=16),
+                messages=trim_conversation(conversation, max_turns=history_turns),
                 model=model,
                 max_tokens=role_cfg.max_tokens,
                 system_prompt=_ASK_MD + code_nav_tools_md(),
@@ -280,6 +281,7 @@ def run_ask(
             ])
             continue
 
+        window = begin_tool_exchange(conversation, raw, history_turns)
         outputs: list[str] = []
         for call in calls:
             ensure_not_cancelled(cancel_check)
@@ -320,7 +322,7 @@ def run_ask(
                         tool_result = dispatch(tool_name, args)
                     duration_ms = (time.perf_counter() - started) * 1000.0
                     if tool_name in ("read_file", "read_symbol"):
-                        tool_result = read_ledger.observe(args, tool_result, len(conversation))
+                        tool_result = read_ledger.observe(tool_result, window)
 
             tool_calls += 1
             if emitter:
@@ -340,26 +342,19 @@ def run_ask(
         feedback = "\n\n".join(outputs)
         if note:
             feedback = f"{note}\n\n{feedback}"
-        conversation.extend([
-            {"role": "assistant", "content": raw},
-            {
-                "role": "user",
-                "content": (
-                    f"{feedback}\n\nYou have used {tool_calls} of "
-                    f"{_MAX_ASK_TOOL_CALLS} read-only tool calls. Call another "
-                    "read-only tool if needed, or answer the user now by emitting "
-                    '{"answer":"..."}.'
-                ),
-            },
-        ])
-        read_ledger.commit(len(conversation) - 1)
+        window[-1]["content"] = (
+            f"{feedback}\n\nYou have used {tool_calls} of "
+            f"{_MAX_ASK_TOOL_CALLS} read-only tool calls. Call another "
+            "read-only tool if needed, or answer the user now by emitting "
+            '{"answer":"..."}.'
+        )
 
     # Budget exhausted: force a final prose answer from what we've gathered.
     ensure_not_cancelled(cancel_check)
     span_model = span_model_name(model, "ask")
     with span_llm_call("ask", "final", span_model, session=telemetry):
         result = call_llm(
-            messages=trim_conversation(conversation, max_turns=16) + [
+            messages=trim_conversation(conversation, max_turns=history_turns) + [
                 {
                     "role": "user",
                     "content": (
