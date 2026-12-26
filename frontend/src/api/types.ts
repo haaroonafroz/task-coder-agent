@@ -164,6 +164,16 @@ export interface ModelInfo {
   discovered_models?: string[];
 }
 
+export type ContextLength = number | "auto";
+
+export interface ContextWindow {
+  configured: ContextLength;
+  server_limit: number | null;
+  context_length: number;
+  context_source: string;
+  safety_margin: number;
+}
+
 export interface ProviderPreset {
   id: string;
   label: string;
@@ -171,7 +181,7 @@ export interface ProviderPreset {
   adapter: string;
   model?: string;
   models_by_role?: Record<string, string>;
-  context_length?: number;
+  context_length?: ContextLength;
 }
 
 export interface MissionsSettingsPayload {
@@ -185,14 +195,15 @@ export interface MissionsSettingsPayload {
       models_by_role: Record<string, string>;
       compat?: string;
       enabled: boolean;
-      context_length: number | null;
+      context_length: ContextLength | null;
       api_key: string;
       api_key_set: boolean;
     }>;
     default_provider: string;
     fallback_order: string[];
     seed: number;
-    context_length: number;
+    context_length: ContextLength;
+    output_mode: "manual" | "auto";
   };
   roles: Record<string, {
     temperature: number;
@@ -299,7 +310,22 @@ export type AgentRole =
   | "ask"
   | "compact";
 
+export interface PromptBudget {
+  context_length: number;
+  context_source: string;
+  server_limit?: number;
+  output_tokens: number;
+  safety_margin: number;
+  prompt_tokens: number;
+  estimated: boolean;
+}
+
 export interface LLMMetrics {
+  prompt_budget?: PromptBudget;
+  tokens_prompt_source?: string;
+  tokens_generated_source?: string;
+  tokens_prefill?: number;
+  server_prompt_ms?: number;
   call_id: string;
   role: AgentRole;
   milestone_id?: string;
@@ -340,6 +366,7 @@ export interface AgentTurn {
   output: string;
   tools: ToolCallEntry[];
   metrics?: LLMMetrics;
+  previousCalls?: LLMMetrics[];
   streaming: boolean;
   ts: string;
 }

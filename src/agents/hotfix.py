@@ -15,7 +15,6 @@ from src.telemetry import TelemetryContext
 _CONFIG_DIR = Path(__file__).parent.parent.parent / "config"
 _HOTFIX_MD = (_CONFIG_DIR / "hotfix.md").read_text(encoding="utf-8")
 MAX_HOTFIX_TOOL_CALLS = 10
-MAX_TOKENS_HOTFIX = 12288
 
 
 def run_hotfix(

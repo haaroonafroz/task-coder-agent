@@ -16,11 +16,11 @@ from src.agents.utils import parse_json_from_text
 from src.decision import decide, finalize as finalize_decision
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
+from src.settings import get_settings
 from src.telemetry import TelemetryContext, span_llm_call
 
 _ROOT = Path(__file__).parent.parent.parent
 _ESCALATION_MD = (_ROOT / "config" / "escalation.md").read_text(encoding="utf-8")
-_MAX_TOKENS = 4096
 
 
 def _summarize_findings(report: dict[str, Any]) -> str:
@@ -98,7 +98,7 @@ def run_escalation_triage(
             result = call_llm(
                 prompt,
                 model=model,
-                max_tokens=_MAX_TOKENS,
+                max_tokens=get_settings().llm.escalation_max_tokens,
                 json_mode=True,
                 role="triage",
                 stream_context=stream_context_for(

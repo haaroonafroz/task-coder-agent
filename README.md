@@ -261,16 +261,46 @@ are *values*. The client maps them onto whatever wire fields the model accepts.
 
 ### Prompt budgets
 
-Each provider attempt uses its own `context_length`, falling back to
-`llm.context_length` when unset. A smaller server limit takes precedence.
-The client checks the running llama.cpp slot size or the selected model's
-`max_model_len` / `context_length` metadata and caches discovery for 60 seconds.
+In **Settings → Models**, choose a global context window and set each
+provider to **Inherit**, **Auto**, a preset, or **Custom**. Changes apply
+on the next call. Use Custom for an exact size like 128,000 tokens. The
+128K preset means 131,072 tokens.
 
-The prompt must fit alongside the requested output (`max_tokens`) and a
-256-token safety margin. For example, an 8,192-token window with 2,048 output
-tokens leaves 5,888 tokens for the prompt. Auto checks each fallback separately.
-If a request cannot fit, shorten the prompt, lower the role's output allowance
-or choose a larger window.
+| Setting | How the harness chooses the window |
+|---|---|
+| Inherit (provider only) | A missing or null provider `context_length` uses `llm.context_length`. |
+| Auto (`"auto"`) | Use the detected capacity. If unavailable, assume 32,768 tokens and flag the estimate. |
+| Positive integer | Use the configured limit, capped by any smaller reported capacity. |
+
+The default global limit remains 32,768. Existing numeric overrides still
+apply. Each attempt, including fallback, checks the running llama.cpp slot
+or the selected role model's `max_model_len` / `context_length` metadata.
+Use **Refresh** after changing the server to bypass the 60-second metadata
+cache. Increasing the configured window cannot increase the server's capacity.
+
+The **Output reservation** control sets `llm.output_mode` independently.
+
+- **Manual** (default) reserves the requested output up to the role's
+  `max_tokens`. Adjust role limits under **Settings → Agent**.
+- **Auto** targets one quarter of the effective window, capped by the request
+  and role limits. It reduces the reservation before trimming history.
+  The minimum is 512 tokens with thinking enabled and 256 otherwise, or the
+  smaller request or role cap. Reasoning and visible output share this budget.
+
+An 8,192-token window with 2,048 output tokens and a 256-token safety margin
+leaves 5,888 tokens for the prompt. If the required prompt and reservation
+cannot fit, the client skips generation on that provider. Tool limits and
+retry counts are independent of these settings.
+
+Specialized calls retain their smaller defaults under `llm`. The keys
+`escalation_max_tokens`, `fix_verifier_max_tokens`, and `judge_max_tokens`
+default to 4,096, 8,192, and 1,024 respectively. Direct calls without a
+requested output size use `default_max_tokens` (2,048).
+
+The chat shows the recorded prompt size, output reservation and available
+input space for each call. The reservation already includes generated tokens.
+Earlier turns keep their recorded limits. Older logs without a recorded
+window show token counts only.
 
 Ask, review, exploration, worker and hotfix append complete exchanges while
 the prompt fits. On overflow they drop older exchanges in groups, keeping
@@ -366,7 +396,8 @@ The following `settings.json` can be used as-is or configured according to user 
       "gpt4o"
     ],
     "seed": 42,
-    "context_length": 32768
+    "context_length": 32768,
+    "output_mode": "manual"
   },
   "roles": {
     "triage": {

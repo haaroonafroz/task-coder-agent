@@ -11,6 +11,7 @@ from typing import Any, Optional
 from pydantic import ValidationError
 
 from src.settings.schema import (
+    DEFAULT_CONTEXT_LENGTH,
     MissionsSettings,
     ProviderConfig,
     PROVIDER_PRESETS,
@@ -147,6 +148,11 @@ def _as_int(raw: str, default: int) -> int:
         return default
 
 
+def _positive_int(raw: str, default: int) -> int:
+    value = _as_int(raw, default)
+    return value if value > 0 else default
+
+
 def _as_float(raw: str, default: float) -> float:
     try:
         return float(raw.strip())
@@ -169,6 +175,8 @@ def migrate_from_env_file(env_file: Path) -> tuple[MissionsSettings, dict[str, s
     providers: list[ProviderConfig] = []
     fallback: list[str] = []
 
+    ctx = env.get("CONTEXT_LEN", "").strip()
+    settings.llm.context_length = "auto" if ctx == "auto" else _positive_int(ctx, DEFAULT_CONTEXT_LENGTH)
     local_url = env.get("LLM_SPECULATIVE_URL", "").strip()
     local_model = env.get("TARGET_MODEL", "").strip() or env.get("MODEL_ALIAS", "").strip()
     if local_url or local_model or env.get("TARGET_MODEL_GGUF", "").strip():
@@ -177,9 +185,8 @@ def migrate_from_env_file(env_file: Path) -> tuple[MissionsSettings, dict[str, s
             spec["base_url"] = local_url
         if local_model:
             spec["model"] = local_model
-        ctx = env.get("CONTEXT_LEN", "").strip()
         if ctx:
-            spec["context_length"] = _as_int(ctx, spec.get("context_length") or 32768)
+            spec["context_length"] = settings.llm.context_length
         providers.append(ProviderConfig(**spec))
         fallback.append("local")
 
@@ -216,7 +223,6 @@ def migrate_from_env_file(env_file: Path) -> tuple[MissionsSettings, dict[str, s
     settings.llm.fallback_order = fallback
     settings.llm.default_provider = "auto" if len(fallback) > 1 else (fallback[0] if fallback else "auto")
     settings.llm.seed = _as_int(env.get("LLM_SEED", ""), settings.llm.seed)
-    settings.llm.context_length = _as_int(env.get("CONTEXT_LEN", ""), settings.llm.context_length)
 
     global_temp = _as_float(env.get("LLM_TEMPERATURE", ""), 0.7)
     global_top_p = _as_float(env.get("LLM_TOP_P", ""), 0.95)
@@ -227,7 +233,7 @@ def migrate_from_env_file(env_file: Path) -> tuple[MissionsSettings, dict[str, s
         role_cfg = settings.roles.for_role(role)
         role_cfg.temperature = _as_float(env.get(f"LLM_TEMPERATURE_{role.upper()}", ""), global_temp)
         role_cfg.top_p = _as_float(env.get(f"LLM_TOP_P_{role.upper()}", ""), global_top_p)
-        role_cfg.max_tokens = _as_int(
+        role_cfg.max_tokens = _positive_int(
             env.get(f"MAX_TOKENS_{role.upper()}", ""),
             role_cfg.max_tokens,
         )

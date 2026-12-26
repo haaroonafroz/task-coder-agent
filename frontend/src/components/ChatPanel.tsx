@@ -78,13 +78,6 @@ export function ChatPanel({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const { models } = useModels();
 
-  const contextLength = useMemo(() => {
-    const selected = models.find((entry) => entry.key === model);
-    const local = models.find((entry) => entry.adapter === "llamacpp_qwen" || entry.key === "local");
-    const auto = models.find((entry) => entry.key === "auto");
-    return selected?.context_length ?? local?.context_length ?? auto?.context_length ?? null;
-  }, [models, model]);
-
   const feed = useMemo(
     () => buildChatItems(messages, events),
     [messages, events],
@@ -205,7 +198,6 @@ export function ChatPanel({
             <PersonaTurn
               key={item.id}
               turn={item}
-              contextLength={contextLength}
             />
           );
         })}

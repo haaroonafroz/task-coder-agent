@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Literal
 from urllib.parse import urlparse
 
@@ -27,7 +27,7 @@ from openai import OpenAI, APIConnectionError, APIStatusError
 from src.prompt_budget import PromptBudget, reset_server_limits, resolve_prompt_budget
 from src.prompt_history import fit_history
 from src.settings import ADAPTER_UNSUPPORTED_PARAMS, get_settings
-from src.settings.schema import RoleSettings
+from src.settings.schema import ContextLength, OutputMode, RoleSettings
 
 # ---------------------------------------------------------------------------
 # Types
@@ -74,8 +74,10 @@ class ResolvedModelConfig:
     api_key: str
     model_name: str
     thinking_level: ThinkingLevel
-    context_length: int
+    context_length: ContextLength
     context_source: str
+    output_mode: OutputMode
+    role_max_tokens: int
     adapter: str = "generic"
     compat: str = "auto"
 
@@ -219,14 +221,6 @@ def _remember_profile(base_url: str, model_name: str, profile: RequestProfile) -
         _LEARNED_PROFILES[_profile_cache_key(base_url, model_name)] = profile.snapshot()
 
 
-def get_context_length() -> int:
-    settings = get_settings()
-    local = settings.provider("local")
-    if local and local.context_length:
-        return max(1024, int(local.context_length))
-    return max(1024, int(settings.llm.context_length or 32768))
-
-
 def _role_settings(role: AgentRole) -> RoleSettings:
     return get_settings().roles.for_role(role)
 
@@ -283,14 +277,14 @@ def resolve_model_config(backend: str, role: AgentRole) -> ResolvedModelConfig:
     configured = provider.context_length
     if configured is None:
         configured = settings.llm.context_length
-    if configured <= 0:
-        raise ValueError(f"{backend}/{model_name} requires a positive context_length")
     return ResolvedModelConfig(
         backend=backend,
         role=role,
         base_url=provider.base_url,
         api_key=provider.api_key or "EMPTY",
         context_length=configured,
+        output_mode=settings.llm.output_mode,
+        role_max_tokens=role_cfg.max_tokens,
         context_source="provider" if provider.context_length is not None else "global",
         model_name=model_name,
         thinking_level=_normalize_thinking(role_cfg, adapter, reasoning=profile.reasoning),
@@ -323,6 +317,7 @@ def get_model_catalog() -> list[dict[str, Any]]:
                 provider.adapter,
                 reasoning=profile.reasoning,
             )
+        configured = provider.context_length if provider.context_length is not None else settings.llm.context_length
         entries.append({
             "key": provider.id,
             "label": provider.display_label(),
@@ -333,9 +328,7 @@ def get_model_catalog() -> list[dict[str, Any]]:
             "model": provider.model_for_role("orchestrator"),
             "models_by_role": models_by_role,
             "thinking_by_role": thinking_by_role,
-            "context_length": provider.context_length or (
-                get_context_length() if provider.adapter == "llamacpp_qwen" else None
-            ),
+            "context_length": None if configured == "auto" else configured,
             "api_key_set": bool(provider.api_key),
         })
 
@@ -354,7 +347,7 @@ def get_model_catalog() -> list[dict[str, Any]]:
         "model": auto_label,
         "models_by_role": {role: "(fallback chain)" for role in roles},
         "thinking_by_role": {role: "per-provider" for role in roles},
-        "context_length": get_context_length(),
+        "context_length": None,  # Each auto attempt has its own window.
         "api_key_set": False,
     })
     return entries
@@ -584,7 +577,7 @@ def tcp_reachable(url: str, timeout: float = 2.0) -> tuple[bool, Optional[str]]:
 def call_llm(
     prompt: Optional[str] = None,
     model: ModelChoice = "auto",
-    max_tokens: int = 2048,
+    max_tokens: Optional[int] = None,
     system_prompt: Optional[str] = None,
     json_mode: bool = False,
     role: AgentRole = "worker",
@@ -600,6 +593,8 @@ def call_llm(
     ``settings.llm.fallback_order``. With ``fit_tool_history``, a successful
     call updates the caller's conversation in place to the history sent.
     """
+    if max_tokens is None:
+        max_tokens = get_settings().llm.default_max_tokens
     candidates = _candidate_ids(model)
     last_exc: Optional[Exception] = None
 
@@ -666,6 +661,7 @@ def _call_single(
     thinking_level = cfg.thinking_level
     if enable_thinking_override is not None and cfg.adapter == "llamacpp_qwen":
         thinking_level = "medium" if enable_thinking_override else "off"
+        cfg = replace(cfg, thinking_level=thinking_level)
 
     model_used = f"{model_key}/{cfg.model_name}"
     client = _build_client(cfg)
@@ -706,6 +702,7 @@ def _call_single(
             retained, budget = fit_history(original, budget, measure)
             kwargs["messages"] = serialize(retained)
         budget.check(model_used)
+        kwargs[profile.token_field] = budget.output_tokens
         if stream_context is not None and _attempt == 0:
             stream_context.start(model_used=model_used, thinking_level=thinking_level)
         try:

@@ -5,7 +5,6 @@ import { formatTs, personaLabel } from "../hooks/useChatTurns";
 
 interface Props {
   turn: AgentTurn;
-  contextLength?: number | null;
 }
 
 function toolCallJson(entry: ToolCallEntry): string {
@@ -58,7 +57,7 @@ function visibleOutput(text: string): string {
   return stripped;
 }
 
-export function PersonaTurn({ turn, contextLength }: Props) {
+export function PersonaTurn({ turn }: Props) {
   const hasThinking = turn.thinking.trim().length > 0;
   const output = visibleOutput(turn.output);
 
@@ -90,7 +89,13 @@ export function PersonaTurn({ turn, contextLength }: Props) {
         </div>
       )}
 
-      {!turn.streaming && <LLMStatsBar metrics={turn.metrics} contextLength={contextLength} />}
+      {!!turn.previousCalls?.length && (
+        <details className="settings-help">
+          <summary>Earlier calls ({turn.previousCalls.length})</summary>
+          {turn.previousCalls.map(call => <LLMStatsBar key={call.call_id} metrics={call} />)}
+        </details>
+      )}
+      {!turn.streaming && <LLMStatsBar metrics={turn.metrics} />}
 
       <div className="ts">{formatTs(turn.ts)}</div>
     </div>
