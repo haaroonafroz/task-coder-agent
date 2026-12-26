@@ -40,3 +40,58 @@ def test_persist_inheritance_and_explicit_auto():
     assert resolve_model_config("q", "worker").context_length == "auto"
     update_settings({"llm": {"context_length": "auto"}})
     assert resolve_model_config("p", "worker").context_length == "auto"
+
+
+@pytest.fixture
+def local_client(monkeypatch):
+    from unittest.mock import MagicMock
+
+    update_settings({"llm": {"context_length": "auto", "output_mode": "auto", "providers": [
+        {"id": "p", "base_url": "http://localhost/v1", "adapter": "llamacpp_qwen"}
+    ]}})
+    client = MagicMock()
+    client.with_options.return_value = client
+    client.get.return_value = {"default_generation_settings": {"n_ctx": 8192}}
+    client.post.return_value = {"input_tokens": 100}
+    client.chat.completions.create.return_value = []
+    monkeypatch.setattr("src.llm_client._build_client", lambda cfg: client)
+    return client
+
+
+@pytest.mark.parametrize("prompt,thinking,expected", [
+    (100, True, 2048), (7300, True, 636), (7600, False, 336), (7600, True, None),
+])
+def test_auto_preserves_prefix_until_minimum(local_client, prompt, thinking, expected):
+    from src.llm_client import call_llm
+
+    local_client.post.return_value = {"input_tokens": prompt}
+    history = [{"role": "user", "content": "brief"}] + [
+        {"role": role, "content": str(i)} for i in range(5) for role in ("assistant", "user")
+    ]
+    original = list(history)
+    create = local_client.chat.completions.create
+    kwargs = dict(messages=history, model="p", enable_thinking=thinking,
+                  fit_tool_history=True, max_tokens=8192)
+    if expected is None:
+        with pytest.raises(RuntimeError, match="context window exceeded"):
+            call_llm(**kwargs)
+        create.assert_not_called()
+    else:
+        budget = call_llm(**kwargs).prompt_budget
+        assert budget.output_tokens == create.call_args.kwargs["max_tokens"] == expected
+        assert budget.server_limit == 8192 and budget.output_mode == "auto"
+        assert create.call_args.kwargs["messages"] == original
+        assert local_client.post.call_count == 1
+    assert history == original
+
+
+@pytest.mark.parametrize("mode,role_cap,requested,expected", [
+    ("manual", 8192, 4096, 4096), ("manual", 500, 8192, 500),
+    ("auto", 700, 8192, 700), ("auto", 8192, 1, 1),
+])
+def test_output_ceiling(local_client, mode, role_cap, requested, expected):
+    from src.llm_client import call_llm
+
+    update_settings({"llm": {"output_mode": mode}, "roles": {"worker": {"max_tokens": role_cap}}})
+    budget = call_llm("hello", model="p", max_tokens=requested).prompt_budget
+    assert budget.output_tokens == local_client.chat.completions.create.call_args.kwargs["max_tokens"] == expected

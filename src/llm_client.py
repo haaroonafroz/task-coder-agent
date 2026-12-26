@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Literal
 from urllib.parse import urlparse
 
@@ -27,7 +27,7 @@ from openai import OpenAI, APIConnectionError, APIStatusError
 from src.prompt_budget import PromptBudget, reset_server_limits, resolve_prompt_budget
 from src.prompt_history import fit_history
 from src.settings import ADAPTER_UNSUPPORTED_PARAMS, get_settings
-from src.settings.schema import ContextLength, RoleSettings
+from src.settings.schema import ContextLength, OutputMode, RoleSettings
 
 # ---------------------------------------------------------------------------
 # Types
@@ -76,6 +76,8 @@ class ResolvedModelConfig:
     thinking_level: ThinkingLevel
     context_length: ContextLength
     context_source: str
+    output_mode: OutputMode
+    role_max_tokens: int
     adapter: str = "generic"
     compat: str = "auto"
 
@@ -281,6 +283,8 @@ def resolve_model_config(backend: str, role: AgentRole) -> ResolvedModelConfig:
         base_url=provider.base_url,
         api_key=provider.api_key or "EMPTY",
         context_length=configured,
+        output_mode=settings.llm.output_mode,
+        role_max_tokens=role_cfg.max_tokens,
         context_source="provider" if provider.context_length is not None else "global",
         model_name=model_name,
         thinking_level=_normalize_thinking(role_cfg, adapter, reasoning=profile.reasoning),
@@ -655,6 +659,7 @@ def _call_single(
     thinking_level = cfg.thinking_level
     if enable_thinking_override is not None and cfg.adapter == "llamacpp_qwen":
         thinking_level = "medium" if enable_thinking_override else "off"
+        cfg = replace(cfg, thinking_level=thinking_level)
 
     model_used = f"{model_key}/{cfg.model_name}"
     client = _build_client(cfg)
@@ -695,6 +700,7 @@ def _call_single(
             retained, budget = fit_history(original, budget, measure)
             kwargs["messages"] = serialize(retained)
         budget.check(model_used)
+        kwargs[profile.token_field] = budget.output_tokens
         if stream_context is not None and _attempt == 0:
             stream_context.start(model_used=model_used, thinking_level=thinking_level)
         try:

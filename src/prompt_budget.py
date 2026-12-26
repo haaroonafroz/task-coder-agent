@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING, Any
 
 from openai import APIError, APIStatusError, OpenAI
 
-from src.settings.schema import DEFAULT_CONTEXT_LENGTH, ContextLength
+from src.settings.schema import DEFAULT_CONTEXT_LENGTH, ContextLength, OutputMode
+
+SAFETY_MARGIN = 256
 
 if TYPE_CHECKING:
     from src.llm_client import ResolvedModelConfig
@@ -49,7 +51,9 @@ class PromptBudget:
     count_source: str
     estimated: bool
     output_tokens: int
-    safety_margin: int = 256
+    safety_margin: int = SAFETY_MARGIN
+    server_limit: int | None = None
+    output_mode: OutputMode = "manual"
 
     @property
     def prompt_limit(self) -> int:
@@ -188,7 +192,20 @@ def resolve_prompt_budget(
                 server.count_unsupported = True
         except (APIError, OSError, ValueError):
             pass
-    if count is not None:
-        return PromptBudget(window, source, count, "llamacpp.input_tokens", False, output)
-    count, method = _estimate(cfg.model_name, kwargs)
-    return PromptBudget(window, source, count, method, True, output)
+    estimated = count is None
+    method = "llamacpp.input_tokens"
+    if count is None:
+        count, method = _estimate(cfg.model_name, kwargs)
+
+    output = min(output, cfg.role_max_tokens)
+    if cfg.output_mode == "auto":
+        # Reasoning and visible text share one completion allowance. Prefer
+        # reducing this reservation to evicting cached exchanges. Keep the
+        # floor on overflow so history fitting (or check) can handle it.
+        minimum = min(output, 512 if cfg.thinking_level != "off" else 256)
+        available = window - count - SAFETY_MARGIN
+        output = max(minimum, min(output, window // 4, available))
+    return PromptBudget(
+        window, source, count, method, estimated, output,
+        server_limit=server.limit, output_mode=cfg.output_mode,
+    )

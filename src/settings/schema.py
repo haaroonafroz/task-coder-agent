@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 TokenCount = Annotated[int, Field(strict=True, gt=0)]
 ContextLength = TokenCount | Literal["auto"]
+OutputMode = Literal["manual", "auto"]
 DEFAULT_CONTEXT_LENGTH = 32768
 
 AdapterName = Literal["generic", "openai", "gemini_openai", "llamacpp_qwen"]
@@ -68,12 +69,13 @@ class LLMSettings(BaseModel):
     fallback_order: list[str] = Field(default_factory=list)
     seed: int = 42
     context_length: ContextLength = DEFAULT_CONTEXT_LENGTH
+    output_mode: OutputMode = "manual"
 
 
 class RoleSettings(BaseModel):
     temperature: float = 0.7
     top_p: float = 0.95
-    max_tokens: int = 8192
+    max_tokens: TokenCount = 8192
     thinking: str = "medium"
     thinking_enabled: bool = True
 
