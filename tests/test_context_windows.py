@@ -113,3 +113,93 @@ def test_task_ceilings_follow_settings_and_role_limits(local_client):
     eval_plan_quality(ctx, model="p")
     assert local_client.chat.completions.create.call_args.kwargs["max_tokens"] == 450
     assert get_settings().runtime == runtime
+
+
+def test_settings_api_and_generation_agree_across_windows(local_client, monkeypatch, tmp_path):
+    import json
+    from fastapi.testclient import TestClient
+    from src.agents.llm_stream_events import LLMStreamContext
+    from src.api.app import create_app
+    from src.events import EventEmitter
+    from src.llm_client import call_llm
+    from src.settings import get_settings
+    from src.settings.store import settings_path
+
+    local_client.__enter__.return_value = local_client
+    monkeypatch.setattr("src.api.routers.models._build_client", lambda cfg: local_client)
+    events = tmp_path / "events.jsonl"
+    emitter = EventEmitter(events, "windows")
+    with TestClient(create_app()) as api:
+        router = api.app.state.router
+        path = "/api/v1/models/p/context?role=worker"
+        for window in (8192, 16384, 32768, 65536, 131072, 128000):
+            response = api.patch("/api/v1/settings", json={
+                "settings": {"llm": {"context_length": window}},
+            })
+            assert response.status_code == 200 and api.app.state.router is router
+            local_client.get.return_value = {"default_generation_settings": {"n_ctx": 131072}}
+            preview = api.get(path).json()
+            assert preview["context_length"] == window
+            assert preview["server_limit"] == 131072
+            for role, cfg in get_settings().roles:
+                result = call_llm("hello", role=role, max_tokens=cfg.max_tokens,
+                                  stream_context=LLMStreamContext(emitter, role))
+                budget = result.prompt_budget
+                assert budget.context_length == window
+                assert budget.output_tokens == min(cfg.max_tokens, window // 4)
+                assert budget.output_tokens == local_client.chat.completions.create.call_args.kwargs["max_tokens"]
+                assert budget.prompt_tokens <= budget.prompt_limit
+        local_client.get.assert_called_once()
+        calls = [e["data"] for e in map(json.loads, events.read_text().splitlines()) if e["type"] == "llm.call"]
+        assert len(calls) == 48
+        assert calls[0]["prompt_budget"]["context_length"] == 8192
+        assert calls[-1]["prompt_budget"]["context_length"] == 128000
+
+        # A server restart can shrink the slot. Refresh updates the runtime cache too.
+        local_client.get.return_value = {"default_generation_settings": {"n_ctx": 8192}}
+        assert api.get(path + "&refresh=true").json()["context_length"] == 8192
+        assert call_llm("small").prompt_budget.context_length == 8192
+        local_client.get.return_value = {}
+        assert api.patch("/api/v1/settings", json={"settings": {"llm": {"context_length": "auto"}}}).is_success
+        assert api.get(path + "&refresh=true").json()["context_source"] == "fallback"
+        assert call_llm("unknown").prompt_budget.context_length == 32768
+        assert api.get("/api/v1/models/auto/context").status_code == 404
+
+        before = settings_path().read_bytes()
+        for invalid in ({"llm": {"context_length": -1}}, {"llm": {"output_mode": "bad"}},
+                        {"roles": {"ask": {"max_tokens": 0}}}):
+            assert api.patch("/api/v1/settings", json={"settings": invalid}).status_code == 400
+            assert settings_path().read_bytes() == before
+            assert get_settings().llm.context_length == "auto"
+
+
+def test_auto_recomputes_fallback_window_and_token_field(local_client):
+    from src.llm_client import call_llm
+
+    update_settings({"llm": {"providers": [
+        {"id": "large", "base_url": "http://large", "context_length": 131072},
+        {"id": "small", "base_url": "http://small", "model": "small",
+         "compat": "openai_reasoning", "context_length": "auto"},
+    ], "fallback_order": ["large", "small"]}})
+    local_client.get.return_value = {"data": [{"id": "small", "max_model_len": 8192}]}
+    create = local_client.chat.completions.create
+    create.side_effect = [ConnectionRefusedError(), []]
+    result = call_llm("hello", role="orchestrator", max_tokens=24576)
+    large, small = [c.kwargs for c in create.call_args_list]
+    assert large["max_tokens"] == 24576
+    assert "max_tokens" not in small and small["max_completion_tokens"] == 2048
+    assert result.fallback_used and result.prompt_budget.context_length == 8192
+    assert result.prompt_budget.output_tokens == 2048
+    assert large["messages"] == small["messages"]
+
+
+@pytest.mark.parametrize("legacy,expected", [("128000", 128000), ("auto", "auto"), ("-1", 32768)])
+def test_legacy_env_migrates_to_valid_settings(tmp_path, legacy, expected):
+    from src.settings import migrate_from_env_file
+
+    env = tmp_path / ".env"
+    env.write_text(f"TARGET_MODEL=tiny\nCONTEXT_LEN={legacy}\nMAX_TOKENS_WORKER=0\n")
+    settings, _ = migrate_from_env_file(env)
+    restored = MissionsSettings.model_validate(settings.persistable_dict())
+    assert restored.llm.context_length == restored.provider("local").context_length == expected
+    assert restored.roles.worker.max_tokens == MissionsSettings().roles.worker.max_tokens
