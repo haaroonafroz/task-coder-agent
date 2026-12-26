@@ -310,7 +310,22 @@ export type AgentRole =
   | "ask"
   | "compact";
 
+export interface PromptBudget {
+  context_length: number;
+  context_source: string;
+  server_limit?: number;
+  output_tokens: number;
+  safety_margin: number;
+  prompt_tokens: number;
+  estimated: boolean;
+}
+
 export interface LLMMetrics {
+  prompt_budget?: PromptBudget;
+  tokens_prompt_source?: string;
+  tokens_generated_source?: string;
+  tokens_prefill?: number;
+  server_prompt_ms?: number;
   call_id: string;
   role: AgentRole;
   milestone_id?: string;
@@ -351,6 +366,7 @@ export interface AgentTurn {
   output: string;
   tools: ToolCallEntry[];
   metrics?: LLMMetrics;
+  previousCalls?: LLMMetrics[];
   streaming: boolean;
   ts: string;
 }

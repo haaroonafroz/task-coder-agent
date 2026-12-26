@@ -3,6 +3,7 @@ import type {
   AgentTurn,
   ChatItem,
   LLMMetrics,
+  PromptBudget,
   Message,
   SSEEvent,
   ToolCallEntry,
@@ -46,6 +47,21 @@ function asArgs(value: unknown): Record<string, unknown> | undefined {
   return value as Record<string, unknown>;
 }
 
+function readBudget(value: unknown): PromptBudget | undefined {
+  const b = asArgs(value);
+  if (!b || asNumber(b.context_length) <= 0 || asNumber(b.output_tokens) <= 0 ||
+      typeof b.prompt_tokens !== "number" || typeof b.safety_margin !== "number") return;
+  return {
+    context_length: asNumber(b.context_length),
+    context_source: asString(b.context_source),
+    server_limit: asNumber(b.server_limit) || undefined,
+    output_tokens: asNumber(b.output_tokens),
+    prompt_tokens: asNumber(b.prompt_tokens),
+    safety_margin: asNumber(b.safety_margin),
+    estimated: Boolean(b.estimated),
+  };
+}
+
 function metricsFromData(data: Record<string, unknown>, callId: string): LLMMetrics {
   return {
     call_id: callId,
@@ -53,6 +69,11 @@ function metricsFromData(data: Record<string, unknown>, callId: string): LLMMetr
     milestone_id: asString(data.milestone_id) || undefined,
     phase: asString(data.phase) || undefined,
     model_used: asString(data.model_used),
+    prompt_budget: readBudget(data.prompt_budget),
+    tokens_prompt_source: asString(data.tokens_prompt_source) || undefined,
+    tokens_generated_source: asString(data.tokens_generated_source) || undefined,
+    tokens_prefill: typeof data.tokens_prefill === "number" ? data.tokens_prefill : undefined,
+    server_prompt_ms: asNumber(data.server_prompt_ms) || undefined,
     tokens_prompt: asNumber(data.tokens_prompt),
     tokens_generated: asNumber(data.tokens_generated),
     prefill_ms: asNumber(data.prefill_ms),
@@ -474,9 +495,12 @@ export function buildChatItems(messages: Message[], events: SSEEvent[]): ChatIte
       const turnId = resolveTurnId(callId, data, askTurnId, protocolCalls);
       const turn = ensureTurn(turns, turnId, data, ev.ts);
       const isAsk = asRole(data.role) === "ask" || turn.role === "ask";
+      if (turn.metrics && turn.metrics.call_id !== callId) {
+        (turn.previousCalls ??= []).push(turn.metrics);
+      }
+      turn.metrics = metricsFromData(data, callId);
       if (protocolCalls.has(callId) || isAsk) {
         const buffer = protocolBuffers.get(callId) || asString(data.output_preview);
-        turn.metrics = metricsFromData(data, callId);
         if (!turn.thinking && turn.metrics.thinking_preview) {
           turn.thinking = turn.metrics.thinking_preview;
         }
@@ -485,7 +509,6 @@ export function buildChatItems(messages: Message[], events: SSEEvent[]): ChatIte
         else if (!isAsk) turn.streaming = false;
       } else {
         turn.streaming = false;
-        turn.metrics = metricsFromData(data, callId);
         if (!turn.thinking && turn.metrics.thinking_preview) {
           turn.thinking = turn.metrics.thinking_preview;
         }

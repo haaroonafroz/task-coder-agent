@@ -685,6 +685,7 @@ body.is-resizing {
 }
 
 .llm-context-track {
+  display: flex;
   height: 4px;
   background: var(--bg-tertiary);
   border-radius: 999px;
@@ -692,8 +693,11 @@ body.is-resizing {
 }
 
 .llm-context-fill {
-  height: 100%;
-  background: var(--border-strong);
+  background: var(--accent);
+}
+
+.llm-context-output {
+  background: var(--text-subtle);
 }
 
 .message.streaming {
