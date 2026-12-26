@@ -62,7 +62,10 @@ def eval_plan_quality(ctx: EvalContext, model: ModelChoice = "auto") -> EvalScor
         "Return JSON only:\n"
         '{"score": 0.0, "summary": "...", "rationale": "...", "issues": ["..."]}'
     )
-    result = call_llm(prompt, model=model, max_tokens=1024, json_mode=True, role="validator")
+    result = call_llm(
+        prompt, model=model, max_tokens=get_settings().llm.judge_max_tokens,
+        json_mode=True, role="validator",
+    )
     return _parse_judge_response(result.text, "plan_quality")
 
 
@@ -95,7 +98,10 @@ def eval_contract_quality(ctx: EvalContext, model: ModelChoice = "auto") -> Eval
         "Return JSON only:\n"
         '{"score": 0.0, "summary": "...", "rationale": "...", "issues": ["..."]}'
     )
-    result = call_llm(prompt, model=model, max_tokens=1024, json_mode=True, role="validator")
+    result = call_llm(
+        prompt, model=model, max_tokens=get_settings().llm.judge_max_tokens,
+        json_mode=True, role="validator",
+    )
     return _parse_judge_response(result.text, "contract_quality")
 
 
@@ -123,7 +129,10 @@ def eval_trajectory_review(ctx: EvalContext, model: ModelChoice = "auto") -> Eva
         "Return JSON only:\n"
         '{"score": 0.0, "summary": "...", "rationale": "...", "issues": ["..."]}'
     )
-    result = call_llm(prompt, model=model, max_tokens=1024, json_mode=True, role="validator")
+    result = call_llm(
+        prompt, model=model, max_tokens=get_settings().llm.judge_max_tokens,
+        json_mode=True, role="validator",
+    )
     return _parse_judge_response(result.text, "trajectory_review")
 
 

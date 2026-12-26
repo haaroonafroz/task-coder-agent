@@ -577,7 +577,7 @@ def tcp_reachable(url: str, timeout: float = 2.0) -> tuple[bool, Optional[str]]:
 def call_llm(
     prompt: Optional[str] = None,
     model: ModelChoice = "auto",
-    max_tokens: int = 2048,
+    max_tokens: Optional[int] = None,
     system_prompt: Optional[str] = None,
     json_mode: bool = False,
     role: AgentRole = "worker",
@@ -593,6 +593,8 @@ def call_llm(
     ``settings.llm.fallback_order``. With ``fit_tool_history``, a successful
     call updates the caller's conversation in place to the history sent.
     """
+    if max_tokens is None:
+        max_tokens = get_settings().llm.default_max_tokens
     candidates = _candidate_ids(model)
     last_exc: Optional[Exception] = None
 

@@ -70,6 +70,11 @@ class LLMSettings(BaseModel):
     seed: int = 42
     context_length: ContextLength = DEFAULT_CONTEXT_LENGTH
     output_mode: OutputMode = "manual"
+    # Calls with a narrower purpose still share the model and role ceiling.
+    default_max_tokens: TokenCount = 2048
+    escalation_max_tokens: TokenCount = 4096
+    fix_verifier_max_tokens: TokenCount = 8192
+    judge_max_tokens: TokenCount = 1024
 
 
 class RoleSettings(BaseModel):

@@ -18,13 +18,13 @@ from src.agents.llm_stream_events import stream_context_for
 from src.agents.utils import parse_json_from_text
 from src.events import EventEmitter
 from src.llm_client import ModelChoice, call_llm, span_model_name
+from src.settings import get_settings
 from src.telemetry import TelemetryContext, span_llm_call
 from src.tools import dispatch
 from src.tools.git_ops import git_diff
 
 _ROOT = Path(__file__).parent.parent.parent
 _FIX_VERIFIER_MD = (_ROOT / "config" / "fix_verifier.md").read_text(encoding="utf-8")
-_MAX_TOKENS = 8192
 
 
 def _bounded_diff(max_chars: int = 6000) -> str:
@@ -160,7 +160,7 @@ def run_fix_verification(
             result = call_llm(
                 prompt,
                 model=model,
-                max_tokens=_MAX_TOKENS,
+                max_tokens=get_settings().llm.fix_verifier_max_tokens,
                 json_mode=True,
                 role="validator",
                 stream_context=stream_context_for(

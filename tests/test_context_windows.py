@@ -95,3 +95,21 @@ def test_output_ceiling(local_client, mode, role_cap, requested, expected):
     update_settings({"llm": {"output_mode": mode}, "roles": {"worker": {"max_tokens": role_cap}}})
     budget = call_llm("hello", model="p", max_tokens=requested).prompt_budget
     assert budget.output_tokens == local_client.chat.completions.create.call_args.kwargs["max_tokens"] == expected
+
+
+def test_task_ceilings_follow_settings_and_role_limits(local_client):
+    from types import SimpleNamespace
+    from src.evals.llm_judge import eval_plan_quality
+    from src.llm_client import call_llm
+    from src.settings import get_settings
+
+    runtime = get_settings().runtime.model_copy()
+    update_settings({"llm": {"default_max_tokens": 777, "judge_max_tokens": 600}})
+    assert call_llm("hello", model="p").prompt_budget.output_tokens == 777
+    ctx = SimpleNamespace(plan={"milestones": ["one"]}, user_request="hello")
+    eval_plan_quality(ctx, model="p")
+    assert local_client.chat.completions.create.call_args.kwargs["max_tokens"] == 600
+    update_settings({"roles": {"validator": {"max_tokens": 450}}})
+    eval_plan_quality(ctx, model="p")
+    assert local_client.chat.completions.create.call_args.kwargs["max_tokens"] == 450
+    assert get_settings().runtime == runtime
