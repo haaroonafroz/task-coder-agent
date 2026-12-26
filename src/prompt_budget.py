@@ -11,8 +11,34 @@ from typing import TYPE_CHECKING, Any
 
 from openai import APIError, APIStatusError, OpenAI
 
+from src.settings.schema import DEFAULT_CONTEXT_LENGTH, ContextLength
+
 if TYPE_CHECKING:
     from src.llm_client import ResolvedModelConfig
+
+
+@dataclass(frozen=True)
+class ContextWindow:
+    configured: ContextLength
+    server_limit: int | None
+    context_length: int
+    context_source: str
+
+
+def resolve_context_window(
+    configured: ContextLength, source: str, server_limit: int | None,
+) -> ContextWindow:
+    """Resolve the selected policy against this model's running capacity."""
+    if configured == "auto":
+        length = server_limit or DEFAULT_CONTEXT_LENGTH
+        source = "server" if server_limit else "fallback"
+    elif _positive(configured) is None:
+        raise ValueError("context_length must be a positive integer or auto")
+    elif server_limit is not None and server_limit < configured:
+        length, source = server_limit, "server"
+    else:
+        length = configured
+    return ContextWindow(configured, server_limit, length, source)
 
 
 @dataclass(frozen=True)
@@ -78,12 +104,12 @@ def _discover_limit(client: OpenAI, cfg: ResolvedModelConfig) -> int | None:
     return None
 
 
-def _server_info(client: OpenAI, cfg: ResolvedModelConfig) -> _ServerInfo:
+def _server_info(client: OpenAI, cfg: ResolvedModelConfig, *, refresh: bool = False) -> _ServerInfo:
     key = (cfg.backend, cfg.base_url, cfg.adapter, cfg.model_name)
     now = time.monotonic()
     with _lock:
         cached = _servers.get(key)
-        if cached and now < cached.expires:
+        if not refresh and cached and now < cached.expires:
             return cached
     try:
         limit = _discover_limit(client, cfg)
@@ -95,6 +121,12 @@ def _server_info(client: OpenAI, cfg: ResolvedModelConfig) -> _ServerInfo:
             del _servers[stale]
         _servers[key] = info
     return info
+
+
+def inspect_context_window(client: OpenAI, cfg: ResolvedModelConfig, *, refresh: bool = False) -> ContextWindow:
+    probe = client.with_options(timeout=2.0, max_retries=0)
+    server = _server_info(probe, cfg, refresh=refresh)
+    return resolve_context_window(cfg.context_length, cfg.context_source, server.limit)
 
 
 @lru_cache(maxsize=4)
@@ -139,9 +171,8 @@ def resolve_prompt_budget(
         raise ValueError(f"{cfg.backend}/{cfg.model_name} requires a positive max_tokens")
     probe = client.with_options(timeout=2.0, max_retries=0)
     server = _server_info(probe, cfg)
-    window, source = cfg.context_length, cfg.context_source
-    if server.limit is not None and server.limit < window:
-        window, source = server.limit, "server"
+    resolved = resolve_context_window(cfg.context_length, cfg.context_source, server.limit)
+    window, source = resolved.context_length, resolved.context_source
 
     count = None
     if cfg.adapter == "llamacpp_qwen" and not server.count_unsupported:

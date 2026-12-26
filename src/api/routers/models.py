@@ -5,7 +5,8 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 
 from src.api.schemas import ModelInfo
-from src.llm_client import get_model_catalog, probe_provider
+from src.llm_client import AgentRole, _build_client, get_model_catalog, probe_provider, resolve_model_config
+from src.prompt_budget import ContextWindow, inspect_context_window
 from src.settings import get_settings
 
 router = APIRouter(prefix="/models", tags=["models"])
@@ -59,3 +60,14 @@ async def get_model(key: str) -> ModelInfo:
         if entry["key"] == key:
             return _to_model_info(entry)
     raise HTTPException(status_code=404, detail=f"Unknown model '{key}'")
+
+
+@router.get("/{key}/context")
+def model_context(key: str, role: AgentRole = "orchestrator", refresh: bool = False) -> ContextWindow:
+    """Inspect a saved provider without sending a prompt or exposing credentials."""
+    try:
+        cfg = resolve_model_config(key, role)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Unknown or disabled provider") from exc
+    with _build_client(cfg) as client:
+        return inspect_context_window(client, cfg, refresh=refresh)

@@ -27,7 +27,7 @@ from openai import OpenAI, APIConnectionError, APIStatusError
 from src.prompt_budget import PromptBudget, reset_server_limits, resolve_prompt_budget
 from src.prompt_history import fit_history
 from src.settings import ADAPTER_UNSUPPORTED_PARAMS, get_settings
-from src.settings.schema import RoleSettings
+from src.settings.schema import ContextLength, RoleSettings
 
 # ---------------------------------------------------------------------------
 # Types
@@ -74,7 +74,7 @@ class ResolvedModelConfig:
     api_key: str
     model_name: str
     thinking_level: ThinkingLevel
-    context_length: int
+    context_length: ContextLength
     context_source: str
     adapter: str = "generic"
     compat: str = "auto"
@@ -219,14 +219,6 @@ def _remember_profile(base_url: str, model_name: str, profile: RequestProfile) -
         _LEARNED_PROFILES[_profile_cache_key(base_url, model_name)] = profile.snapshot()
 
 
-def get_context_length() -> int:
-    settings = get_settings()
-    local = settings.provider("local")
-    if local and local.context_length:
-        return max(1024, int(local.context_length))
-    return max(1024, int(settings.llm.context_length or 32768))
-
-
 def _role_settings(role: AgentRole) -> RoleSettings:
     return get_settings().roles.for_role(role)
 
@@ -283,8 +275,6 @@ def resolve_model_config(backend: str, role: AgentRole) -> ResolvedModelConfig:
     configured = provider.context_length
     if configured is None:
         configured = settings.llm.context_length
-    if configured <= 0:
-        raise ValueError(f"{backend}/{model_name} requires a positive context_length")
     return ResolvedModelConfig(
         backend=backend,
         role=role,
@@ -323,6 +313,7 @@ def get_model_catalog() -> list[dict[str, Any]]:
                 provider.adapter,
                 reasoning=profile.reasoning,
             )
+        configured = provider.context_length if provider.context_length is not None else settings.llm.context_length
         entries.append({
             "key": provider.id,
             "label": provider.display_label(),
@@ -333,9 +324,7 @@ def get_model_catalog() -> list[dict[str, Any]]:
             "model": provider.model_for_role("orchestrator"),
             "models_by_role": models_by_role,
             "thinking_by_role": thinking_by_role,
-            "context_length": provider.context_length or (
-                get_context_length() if provider.adapter == "llamacpp_qwen" else None
-            ),
+            "context_length": None if configured == "auto" else configured,
             "api_key_set": bool(provider.api_key),
         })
 
@@ -354,7 +343,7 @@ def get_model_catalog() -> list[dict[str, Any]]:
         "model": auto_label,
         "models_by_role": {role: "(fallback chain)" for role in roles},
         "thinking_by_role": {role: "per-provider" for role in roles},
-        "context_length": get_context_length(),
+        "context_length": None,  # Each auto attempt has its own window.
         "api_key_set": False,
     })
     return entries

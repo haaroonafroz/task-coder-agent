@@ -8,10 +8,14 @@ an overlay for Docker / CI.
 
 from __future__ import annotations
 
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+
+TokenCount = Annotated[int, Field(strict=True, gt=0)]
+ContextLength = TokenCount | Literal["auto"]
+DEFAULT_CONTEXT_LENGTH = 32768
 
 AdapterName = Literal["generic", "openai", "gemini_openai", "llamacpp_qwen"]
 CompatName = Literal["auto", "classic", "openai_reasoning"]
@@ -45,7 +49,7 @@ class ProviderConfig(BaseModel):
     models_by_role: dict[str, str] = Field(default_factory=dict)
     compat: CompatName = "auto"
     enabled: bool = True
-    context_length: Optional[int] = None
+    context_length: ContextLength | None = None  # None inherits the global policy.
     api_key: str = ""
     api_key_set: bool = False
 
@@ -63,7 +67,7 @@ class LLMSettings(BaseModel):
     default_provider: str = "auto"
     fallback_order: list[str] = Field(default_factory=list)
     seed: int = 42
-    context_length: int = 32768
+    context_length: ContextLength = DEFAULT_CONTEXT_LENGTH
 
 
 class RoleSettings(BaseModel):
@@ -295,7 +299,6 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
         "base_url": "http://127.0.0.1:8001/v1",
         "adapter": "llamacpp_qwen",
         "model": "",
-        "context_length": 32768,
     },
     {
         "id": "ollama",
