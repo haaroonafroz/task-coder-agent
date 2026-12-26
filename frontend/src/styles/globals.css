@@ -1328,6 +1328,21 @@ body.is-resizing {
   align-items: center;
 }
 
+.context-controls {
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+
+.context-controls > label,
+.context-controls > select {
+  flex: 1 1 145px;
+  min-width: 0;
+}
+
+.context-controls > span {
+  align-self: center;
+}
+
 .settings-help {
   color: var(--text-muted);
   font-size: 12px;

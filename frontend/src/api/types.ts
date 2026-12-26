@@ -164,6 +164,16 @@ export interface ModelInfo {
   discovered_models?: string[];
 }
 
+export type ContextLength = number | "auto";
+
+export interface ContextWindow {
+  configured: ContextLength;
+  server_limit: number | null;
+  context_length: number;
+  context_source: string;
+  safety_margin: number;
+}
+
 export interface ProviderPreset {
   id: string;
   label: string;
@@ -171,7 +181,7 @@ export interface ProviderPreset {
   adapter: string;
   model?: string;
   models_by_role?: Record<string, string>;
-  context_length?: number;
+  context_length?: ContextLength;
 }
 
 export interface MissionsSettingsPayload {
@@ -185,14 +195,15 @@ export interface MissionsSettingsPayload {
       models_by_role: Record<string, string>;
       compat?: string;
       enabled: boolean;
-      context_length: number | null;
+      context_length: ContextLength | null;
       api_key: string;
       api_key_set: boolean;
     }>;
     default_provider: string;
     fallback_order: string[];
     seed: number;
-    context_length: number;
+    context_length: ContextLength;
+    output_mode: "manual" | "auto";
   };
   roles: Record<string, {
     temperature: number;

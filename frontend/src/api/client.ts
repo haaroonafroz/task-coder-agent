@@ -26,6 +26,7 @@ import type {
   WorkspaceKind,
   WorkspaceInfo,
   SettingsResponse,
+  ContextWindow,
 } from "./types";
 
 const BASE = "/api/v1";
@@ -227,6 +228,11 @@ export const api = {
 
   health(): Promise<{ status: string }> {
     return req(`/health`);
+  },
+
+  modelContext(id: string, role: string, refresh: boolean): Promise<ContextWindow> {
+    const query = new URLSearchParams({ role, refresh: String(refresh) });
+    return req(`/models/${encodeURIComponent(id)}/context?${query}`);
   },
 
   getSettings(): Promise<SettingsResponse> {

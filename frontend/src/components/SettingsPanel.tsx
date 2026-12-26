@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ContextWindowField, ProviderCapacity } from "./ContextWindowField";
 import { api } from "../api/client";
 import type { MissionsSettingsPayload, ProviderPreset, SettingsResponse } from "../api/types";
 
@@ -169,6 +170,24 @@ export function SettingsPanel({ open, onClose, onSaved }: Props) {
                   ))}
                 </select>
               </div>
+              <div className="settings-card">
+                <ContextWindowField label="Global context window" value={settings.llm.context_length}
+                  disabled={saving} onSave={context_length => {
+                    if (context_length !== null) void save({ ...settings, llm: { ...settings.llm, context_length } });
+                  }} />
+                <label>Output reservation
+                  <select value={settings.llm.output_mode} disabled={saving}
+                    onChange={e => void save({ ...settings, llm: { ...settings.llm,
+                      output_mode: e.target.value === "auto" ? "auto" : "manual" } })}>
+                    <option value="manual">Manual (agent limits)</option>
+                    <option value="auto">Auto (adapt to prompt)</option>
+                  </select>
+                </label>
+                <p className="settings-help">
+                  Auto targets a quarter of the window, including thinking, up to each agent’s limit.
+                  It reduces the reservation to keep more history. Changes apply on the next call.
+                </p>
+              </div>
               {settings.llm.providers.map((p) => (
                 <div key={p.id} className="settings-card">
                   <div className="settings-card-title">
@@ -227,6 +246,10 @@ export function SettingsPanel({ open, onClose, onSaved }: Props) {
                     <button onClick={() => void test(p.id)}>Test</button>
                     <button className="danger" onClick={() => removeProvider(p.id)}>Remove</button>
                   </div>
+                  <ContextWindowField label="Provider context window" value={p.context_length}
+                    inherited={settings.llm.context_length} disabled={saving}
+                    onSave={context_length => updateProvider(p.id, { context_length })} />
+                  {p.enabled && <ProviderCapacity provider={p} settings={settings} />}
                 </div>
               ))}
               {probeMsg && <div className="settings-help">{probeMsg}</div>}
@@ -264,16 +287,18 @@ export function SettingsPanel({ open, onClose, onSaved }: Props) {
                     <label>max tokens</label>
                     <input
                       type="number"
-                      value={cfg.max_tokens}
-                      onChange={(e) =>
-                        void save({
-                          ...settings,
-                          roles: {
-                            ...settings.roles,
-                            [role]: { ...cfg, max_tokens: Number(e.target.value) },
-                          },
-                        })
-                      }
+                      min={1} required
+                      key={cfg.max_tokens}
+                      defaultValue={cfg.max_tokens}
+                      onBlur={e => {
+                        const max_tokens = e.target.valueAsNumber;
+                        if (!Number.isSafeInteger(max_tokens) || max_tokens < 1) {
+                          e.target.value = String(cfg.max_tokens);
+                          setError("Enter a positive whole number for max tokens.");
+                        } else if (max_tokens !== cfg.max_tokens) {
+                          void save({ ...settings, roles: { ...settings.roles, [role]: { ...cfg, max_tokens } } });
+                        }
+                      }}
                     />
                   </div>
                   <div className="settings-row">

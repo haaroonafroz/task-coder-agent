@@ -95,8 +95,12 @@ async def patch_settings(body: SettingsUpdate, request: Request) -> SettingsResp
         update_settings(merged_patch)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    _rebuild_router(request)
     settings = get_settings()
+    # Updating token budgets must not tear down the active embedding index.
+    if (settings.qdrant != current.qdrant or settings.embeddings != current.embeddings
+            or [(p.id, p.api_key) for p in settings.llm.providers]
+            != [(p.id, p.api_key) for p in current.llm.providers]):
+        _rebuild_router(request)
     return SettingsResponse(
         settings=settings.redacted_dict(),
         home=str(resolve_home()),

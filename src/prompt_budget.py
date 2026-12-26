@@ -25,6 +25,7 @@ class ContextWindow:
     server_limit: int | None
     context_length: int
     context_source: str
+    safety_margin: int = SAFETY_MARGIN
 
 
 def resolve_context_window(
